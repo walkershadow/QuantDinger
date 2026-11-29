@@ -6,6 +6,8 @@ Kept separate from AnalysisService to avoid circular imports.
 """
 import json
 import os
+import re
+from urllib.parse import urlparse
 import requests
 from typing import Dict, Any, Optional, List
 from enum import Enum
@@ -445,6 +447,17 @@ class LLMService:
             session.close()
         return response
 
+    def _chat_generation_parameters(self, model: str, base_url: str, temperature: float) -> dict:
+        """Adapt native GPT-5 requests without changing gateway/provider contracts."""
+        if (
+            urlparse(base_url).hostname == "api.openai.com"
+            and re.match(r"^gpt-5(?:[.\-]|$)", model or "")
+        ):
+            # GPT-5 uses a combined reasoning/output budget. Sampling controls
+            # depend on the reasoning mode, so retain the model's defaults.
+            return {"max_completion_tokens": self.get_max_tokens()}
+        return {"temperature": temperature, "max_tokens": self.get_max_tokens()}
+
     def _call_openai_compatible(self, messages: list, model: str, temperature: float, 
                                  api_key: str, base_url: str, timeout: int,
                                  use_json_mode: bool = True, allow_response_format_retry: bool = False) -> str:
@@ -463,8 +476,7 @@ class LLMService:
         data = {
             "model": model,
             "messages": messages,
-            "temperature": temperature,
-            "max_tokens": self.get_max_tokens(),
+            **self._chat_generation_parameters(model, base_url, temperature),
         }
         
         # AtlasCloud documents the OpenAI-compatible ChatCompletion shape, but
@@ -953,8 +965,7 @@ class LLMService:
         data = {
             "model": model,
             "messages": messages,
-            "temperature": temperature,
-            "max_tokens": self.get_max_tokens(),
+            **self._chat_generation_parameters(model, base_url, temperature),
             "stream": True,
         }
         response = self._llm_post(url, headers=headers, json_payload=data, timeout=timeout, stream=True)
