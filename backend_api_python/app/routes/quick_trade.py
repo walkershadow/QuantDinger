@@ -26,31 +26,26 @@ from typing import Any, Dict, List, Optional
 from flask import g, jsonify, request
 from app.openapi.blueprint import HumanBlueprint as Blueprint
 from app.openapi.schemas.high_risk import (
-    QuickTradeCancelRequestSchema,
-    QuickTradeCloseRequestSchema,
-    QuickTradeOrderRequestSchema,
-    QuickTradeProtectionRequestSchema,
+    QuickTradeCancelRequestSchema, QuickTradeCloseRequestSchema,
+    QuickTradeOrderRequestSchema, QuickTradeProtectionRequestSchema,
 )
 from app.utils.db import get_db_connection
 from app.utils.logger import get_logger
-from app.utils.auth import login_required
+from app.utils.auth import login_required, trading_required
 from app.utils.timeutil import to_utc_iso
 from app.services.quick_trade.balances import (
-    empty_balance_dict,
-    fetch_balance_raw,
+    empty_balance_dict, fetch_balance_raw,
     parse_balance as _parse_balance,  # noqa: F401 - compatibility export
 )
 from app.services.quick_trade.credentials import build_exchange_config, create_exchange_client
 from app.services.quick_trade.errors import (
-    exchange_error_user_message,
-    merge_balance_leg_errors,
+    exchange_error_user_message, merge_balance_leg_errors,
     parse_trade_error_hint,
 )
 from app.services.quick_trade.orders import (
     attach_quick_trade_protection,
     enrich_fill,
     limit_order_kwargs,
-    quick_trade_protection_status,
     quick_order_status,
 )
 from app.services.quick_trade.symbols import is_supported_crypto_exchange, symbols_match as quick_trade_symbols_match
@@ -69,6 +64,7 @@ from app.services.quick_trade.positions import (
 )
 from app.services.quick_trade.strategy_conflicts import cached_recent_strategy_activity as _recent_strategy_conflict
 from app.services.quick_trade.sizing import (
+    QuickTradeSizingError,
     convert_usdt_to_base_qty as _convert_usdt_to_base_qty,
     resolve_order_notional_usdt as _resolve_order_notional_usdt,
 )
@@ -218,6 +214,7 @@ def _record_quick_trade(
 # ---------- endpoints ----------
 @quick_trade_blp.route('/place-order', methods=['POST'])
 @login_required
+@trading_required
 @quick_trade_blp.arguments(QuickTradeOrderRequestSchema, location="json")
 @serialized_quick_trade_order
 def place_order(body):
@@ -257,6 +254,13 @@ def place_order(body):
         market_type = str(body.get("market_type") or "").strip().lower()
         tp_price = float(body.get("tp_price") or 0)
         sl_price = float(body.get("sl_price") or 0)
+        from app.services.quick_trade.protection_policy import protection_error_code, protection_values, validate_manual_protection
+        try:
+            protection = protection_values(body)
+        except ValueError as exc:
+            return jsonify({"code": 0, "msg": protection_error_code(exc)}), 400
+        trailing_stop_pct = protection["trailing_stop_pct"]
+        trailing_activation_pct = protection["trailing_activation_pct"]
         source = str(body.get("source") or "manual").strip()
         margin_mode = str(body.get("margin_mode") or body.get("marginMode") or "").strip().lower()
         if margin_mode in ("cross", "crossed"):
@@ -312,6 +316,10 @@ def place_order(body):
         qt_rej = _reject_quick_trade_if_desktop_broker(exchange_id)
         if qt_rej is not None:
             return qt_rej
+        try:
+            validate_manual_protection(body, exchange_id=exchange_id, market_type=market_type)
+        except ValueError as exc:
+            return jsonify({"code": 0, "msg": protection_error_code(exc)}), 400
         client = create_exchange_client(exchange_config, market_type=market_type)
 
         strategy_conflict = _recent_strategy_conflict(
@@ -328,17 +336,6 @@ def place_order(body):
                 "error_hint": "quickTrade.workflow.strategyConflict",
                 "data": {"strategy_conflict": strategy_conflict},
             }), 409
-
-        if market_type == "swap":
-            configure_quick_trade_derivatives(
-                client,
-                user_id=user_id,
-                credential_id=credential_id,
-                exchange_id=exchange_id,
-                symbol=symbol,
-                leverage=leverage,
-                margin_mode=margin_mode,
-            )
 
         # Spot orders may use quote notional or base quantity.
         # Swap input is margin and expands by leverage.
@@ -428,14 +425,16 @@ def place_order(body):
                     except Exception as be:
                         logger.warning("spot buy balance pre-check skipped: %s", be)
         
-        # Validate conversion: equal values usually mean the price lookup fallback was used.
-        if market_type != "spot" and base_qty == order_notional_usdt and order_notional_usdt >= 1:
-            logger.error(
-                "USDT conversion may have failed: base_qty (%s) equals order_notional_usdt (%s)",
-                base_qty,
-                order_notional_usdt,
+        if market_type == "swap":
+            configure_quick_trade_derivatives(
+                client,
+                user_id=user_id,
+                credential_id=credential_id,
+                exchange_id=exchange_id,
+                symbol=symbol,
+                leverage=leverage,
+                margin_mode=margin_mode,
             )
-            logger.error(f"This suggests the price fetch failed. Order may fail due to insufficient margin.")
 
         executable_base_qty, quantity_snapshot = normalized_submission_quantity(
             client,
@@ -513,7 +512,7 @@ def place_order(body):
         exchange_status = ""
         enrich = {"fee_status": "pending", "fees_by_ccy": {}}
         if exchange_order_id and (
-            order_type == "limit" or tp_price > 0 or sl_price > 0
+            order_type == "limit" or tp_price > 0 or sl_price > 0 or trailing_stop_pct > 0
         ):
             enrich = enrich_fill(
                 client,
@@ -546,36 +545,7 @@ def place_order(body):
                     fill_price=avg_fill,
                 )
 
-        protection_result: list[Dict[str, Any]] = []
-        protection_error = ""
-        try:
-            protection_result = attach_quick_trade_protection(
-                client,
-                symbol=symbol,
-                side=side,
-                filled_qty=filled,
-                avg_price=avg_fill,
-                tp_price=tp_price,
-                sl_price=sl_price,
-                market_type=market_type,
-                exchange_config=exchange_config,
-                leverage=leverage,
-                margin_mode=margin_mode,
-                client_order_id=f"{client_order_id}p",
-            )
-        except Exception as protection_exc:
-            protection_error = str(protection_exc)
-            logger.error("Quick Trade native protection failed order=%s: %s", exchange_order_id, protection_exc)
-
-        protection_status, protection_error = quick_trade_protection_status(
-            requested=tp_price > 0 or sl_price > 0,
-            market_type=market_type,
-            filled_qty=filled,
-            avg_price=avg_fill,
-            responses=protection_result,
-            error=protection_error,
-        )
-
+        protection_status = ("dispatching" if filled > 0 and avg_fill > 0 else "pending_fill") if (tp_price > 0 or sl_price > 0 or trailing_stop_pct > 0) else "not_requested"
         status = quick_order_status(
             requested_qty=status_base_qty,
             filled_qty=filled,
@@ -592,10 +562,14 @@ def place_order(body):
             "amount_semantics": "base_quantity" if uses_base_quantity else ("margin" if market_type == "swap" else "quote_notional"),
             "input_base_quantity": requested_base_quantity if uses_base_quantity else None,
             "exchange_status": exchange_status,
-            "native_protection": protection_result,
-            "native_protection_error": protection_error,
+            "tp_price": tp_price if tp_price > 0 else None,
+            "sl_price": sl_price if sl_price > 0 else None,
+            "trailing_stop_pct": trailing_stop_pct if trailing_stop_pct > 0 else None,
+            "trailing_activation_pct": trailing_activation_pct if trailing_activation_pct > 0 else None,
+            "native_protection": [],
+            "native_protection_error": "",
             "protection_status": protection_status,
-            "protected_filled_qty": filled if protection_result else 0.0,
+            "protected_filled_qty": filled if protection_status == "attached" else 0.0,
             "margin_mode": margin_mode,
             "client_order_id": client_order_id,
             "instrument_id": str((resolved_product or {}).get("instrument_id") or ""),
@@ -624,13 +598,23 @@ def place_order(body):
             exchange_order_id=exchange_order_id,
             filled=filled,
             avg_price=avg_fill,
-            error_msg=protection_error,
+            error_msg="",
             source=source,
             raw_result=raw_record,
             commission=commission,
             commission_ccy=commission_ccy,
             commission_quote=commission_quote,
             client_order_id=client_order_id,
+        )
+
+        from app.services.quick_trade.protection_submission import finish_recorded_protection
+        protection_status, protection_error = finish_recorded_protection(
+            trade_id, raw_record["_quick_trade"], client, submit=attach_quick_trade_protection,
+            symbol=symbol, side=side, filled_qty=filled, avg_price=avg_fill,
+            tp_price=tp_price, sl_price=sl_price, market_type=market_type,
+            exchange_config=exchange_config, leverage=leverage, margin_mode=margin_mode,
+            client_order_id=f"{client_order_id}p", trailing_stop_pct=trailing_stop_pct,
+            trailing_activation_pct=trailing_activation_pct,
         )
 
         return jsonify({
@@ -649,6 +633,12 @@ def place_order(body):
             },
         })
 
+    except QuickTradeSizingError:
+        return jsonify({
+            "code": 0,
+            "msg": "quickTrade.errorHints.sizingUnavailable",
+            "error_hint": "quickTrade.errorHints.sizingUnavailable",
+        }), 400
     except Exception as e:
         logger.error(f"quick trade failed: {e}")
         logger.error(traceback.format_exc())
@@ -1191,6 +1181,7 @@ def _quick_trade_net_base_qty(
 
 @quick_trade_blp.route('/close-position', methods=['POST'])
 @login_required
+@trading_required
 @quick_trade_blp.arguments(QuickTradeCloseRequestSchema, location="json")
 @serialized_quick_trade_close
 def close_position(body):
@@ -1638,6 +1629,7 @@ def close_position(body):
 
 @quick_trade_blp.route('/cancel-order', methods=['POST'])
 @login_required
+@trading_required
 @quick_trade_blp.arguments(QuickTradeCancelRequestSchema, location="json")
 def cancel_order(body):
     """Cancel an active Quick Trade limit order owned by the current user."""
@@ -1761,7 +1753,8 @@ def cancel_order(body):
                     commission = %s,
                     commission_ccy = %s,
                     commission_quote = %s,
-                    raw_result = %s
+                    raw_result = jsonb_set(COALESCE(raw_result, '{}'::jsonb), '{_quick_trade}',
+                        COALESCE(raw_result->'_quick_trade', '{}'::jsonb) || %s::jsonb)
                 WHERE id = %s AND user_id = %s
                   AND status IN ('new', 'open', 'pending', 'accepted', 'submitted', 'partial', 'partially_filled')
                 """,
@@ -1772,7 +1765,7 @@ def cancel_order(body):
                     commission,
                     commission_ccy,
                     commission_quote,
-                    json.dumps(stored_raw, ensure_ascii=False),
+                    json.dumps({key: metadata[key] for key in ("cancelled_at", "cancel_outcome", "exchange_status")}),
                     trade_id,
                     user_id,
                 ),
@@ -1911,6 +1904,11 @@ def get_history():
             })
 
         data = resolve_trade_history(trades, user_id, credential_id, symbol, market_type, limit, offset)
+        data["protection_alerts"] = [
+            {"trade_id": item["id"], "status": item["protection_status"],
+             "message": "quickTrade.protection.reviewRequired"}
+            for item in trades if item.get("protection_status") == "failed"
+        ]
         return jsonify({"code": 1, "msg": "success", "data": data})
     except Exception as e:
         logger.error(f"get_history failed: {e}")
@@ -1981,6 +1979,7 @@ def get_position_protection():
 
 @quick_trade_blp.route('/position-protection', methods=['POST'])
 @login_required
+@trading_required
 @quick_trade_blp.arguments(QuickTradeProtectionRequestSchema, location="json")
 def set_position_protection(body):
     from app.services.quick_trade.position_activity import gate_protection_orders, validate_exit_price

@@ -6,12 +6,16 @@ import json
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
-from app.utils.db import get_db_connection
+from app.utils.db import get_db_connection, get_db_transaction
 from app.utils.logger import get_logger
 
 logger = get_logger(__name__)
 
 OPEN_STATUSES = ("pending", "open", "partial")
+
+
+class GridOrderLedgerUnavailable(RuntimeError):
+    """The order ledger cannot be read; it must not be treated as empty."""
 
 
 def _ensure_table() -> None:
@@ -116,6 +120,88 @@ class GridRestingOrderRepository:
     def __init__(self) -> None:
         _ensure_table()
 
+    def list_for_audit(self, strategy_id: int) -> List[GridRestingOrder]:
+        """Rotate unresolved orders first, including terminal fills awaiting posting."""
+        with get_db_connection() as db:
+            cur = db.cursor()
+            cur.execute("""SELECT * FROM qd_grid_resting_orders
+                WHERE strategy_id = %s AND (status = ANY(%s)
+                    OR processed_fill_qty + 1e-12 < filled_quantity)
+                ORDER BY COALESCE(extra->'exchange_audit'->>'checked_at', ''), id
+                LIMIT 500""", (int(strategy_id), list(OPEN_STATUSES)))
+            rows = cur.fetchall() or []
+            cur.close()
+        return [GridRestingOrder.from_row(dict(row)) for row in rows]
+
+    def save_audit(self, order: GridRestingOrder, audit: dict) -> None:
+        """Replace only audit metadata, never concurrent fill or cell state."""
+        with get_db_connection() as db:
+            cur = db.cursor()
+            cur.execute("""UPDATE qd_grid_resting_orders
+                SET extra = COALESCE(extra, '{}'::jsonb) || %s::jsonb
+                WHERE id = %s AND strategy_id = %s
+                  AND COALESCE(exchange_order_id, '') = %s""",
+                (json.dumps({'exchange_audit': audit}), int(order.id),
+                 int(order.strategy_id), str(order.exchange_order_id or '')))
+            db.commit()
+            cur.close()
+
+    def execution_bindings(self, order_ids: list) -> dict:
+        with get_db_connection() as db:
+            cur = db.cursor()
+            cur.execute("""SELECT * FROM qd_live_order_bindings
+                WHERE owner_type = 'grid' AND owner_id = ANY(%s)""", (list(order_ids),))
+            rows = cur.fetchall() or []
+            cur.close()
+        return {int(row['owner_id']): dict(row) for row in rows}
+
+    @staticmethod
+    def _reservation_snapshot(orders: List[GridRestingOrder]) -> list:
+        return sorted(
+            (int(row.id or 0), row.status, float(row.quantity), float(row.filled_quantity),
+             float(row.processed_fill_qty))
+            for row in orders
+        )
+
+    def reserve_pending(
+        self, order: GridRestingOrder, expected_orders: List[GridRestingOrder],
+    ) -> Optional[int]:
+        """Commit an intent before submitting; serialize against fills and other intents."""
+        from app.services.live_trading.fill_accounting import lock_strategy_fills
+
+        try:
+            with get_db_transaction():
+                lock_strategy_fills(order.strategy_id)
+                current = self.list_open(order.strategy_id)
+                if self._reservation_snapshot(current) != self._reservation_snapshot(expected_orders):
+                    return None
+                if any(row.status == "pending" for row in current):
+                    return None
+                order.status = "pending"
+                identifier = self.insert(order)
+                if not identifier:
+                    raise RuntimeError("Grid pending intent could not be persisted")
+            return identifier
+        except Exception as exc:
+            logger.warning("grid pending reservation failed sid=%s: %s", order.strategy_id, exc)
+            return None
+
+    def acknowledge_submission(self, order_id: int, exchange_order_id: str) -> bool:
+        """Never regress an order already reconciled by REST or a private stream."""
+        with get_db_connection() as db:
+            cur = db.cursor()
+            cur.execute(
+                """UPDATE qd_grid_resting_orders
+                   SET status = 'open', exchange_order_id = %s, updated_at = NOW()
+                   WHERE id = %s AND status IN ('pending', 'open')
+                     AND filled_quantity = 0 AND processed_fill_qty = 0""",
+                (str(exchange_order_id), int(order_id)),
+            )
+            updated = cur.rowcount == 1
+            db.commit()
+            cur.close()
+        return updated
+
     def insert(self, order: GridRestingOrder) -> Optional[int]:
         try:
             with get_db_connection() as db:
@@ -197,6 +283,32 @@ class GridRestingOrderRepository:
             logger.warning("grid resting update failed id=%s: %s", order_id, e)
             return False
 
+    def mark_cancelled_if_unfilled(self, order_id: int, exchange_order_id: str) -> bool:
+        """Apply an exchange-confirmed cancel to an open order that never filled.
+
+        The guards make this a no-op if a fill poller or private stream touched
+        the row first, so no fill can be dropped from the strategy ledger.
+        """
+        if not str(exchange_order_id or "").strip():
+            return False
+        try:
+            with get_db_connection() as db:
+                cur = db.cursor()
+                cur.execute(
+                    """UPDATE qd_grid_resting_orders
+                       SET status = 'cancelled', updated_at = NOW()
+                       WHERE id = %s AND status = 'open' AND exchange_order_id = %s
+                         AND filled_quantity = 0 AND processed_fill_qty = 0""",
+                    (int(order_id), str(exchange_order_id)),
+                )
+                updated = cur.rowcount == 1
+                db.commit()
+                cur.close()
+            return updated
+        except Exception as e:
+            logger.warning("grid resting cancel reconcile failed id=%s: %s", order_id, e)
+            return False
+
     def list_unprocessed(self, strategy_id: int) -> List[GridRestingOrder]:
         """Orders with exchange fills not yet written to the strategy trade ledger."""
         try:
@@ -259,7 +371,7 @@ class GridRestingOrderRepository:
                 cur.close()
         except Exception as e:
             logger.warning("grid resting list_open failed: %s", e)
-            return []
+            raise GridOrderLedgerUnavailable("Grid order ledger is unavailable") from e
         return [GridRestingOrder.from_row(dict(r)) for r in rows]
 
     def list_for_strategy(
@@ -328,8 +440,9 @@ class GridRestingOrderRepository:
                 row = cur.fetchone()
                 cur.close()
                 return bool(row)
-        except Exception:
-            return False
+        except Exception as exc:
+            logger.warning("grid resting has_open_for_cell unavailable: %s", exc)
+            return True
 
     def cancel_all(self, strategy_id: int, symbol: Optional[str] = None) -> int:
         try:

@@ -10,7 +10,6 @@ from app.workers.trading import TradingWorker
 from app.services.pending_order_worker import PendingOrderWorker
 from app.services.grid.exchange_orders import cancel_grid_order
 from app.services.live_trading.gate import GateSpotClient, GateUsdtFuturesClient
-from app.services.live_trading.base import LiveTradingError
 
 
 class LeaseDatabase:
@@ -75,7 +74,11 @@ def test_restore_24_strategies_schedules_without_serial_ready_waits(monkeypatch)
         database.strategies[kwargs['strategy_id']] = database.now + kwargs['lease_seconds']
         return 1
     executor.start_strategy, executor.wait_strategy_running = start, wait
-    repository = SimpleNamespace(has_pending_stop=lambda _: False, acquire_strategy_lease=acquire)
+    repository = SimpleNamespace(
+        has_pending_stop=lambda _: False,
+        acquire_strategy_lease=acquire,
+        runtime_request=lambda _: {"retry_after_seconds": 0, "startup_retry_at": 0},
+    )
     worker = TradingWorker(executor, repository)
     heartbeat = worker._lease_heartbeat
     heartbeat._connect = lambda: database
@@ -184,12 +187,23 @@ def test_gate_grid_cancel_uses_native_signature(client_class, path):
     client._signed_request.assert_called_once_with('DELETE', path, **expected)
 
 
-def test_gate_cancel_without_confirmed_order_id_is_not_reported_successful():
-    client = GateSpotClient.__new__(GateSpotClient)
-    client._signed_request = Mock()
-    with pytest.raises(LiveTradingError):
-        cancel_grid_order(client, symbol='BTC/USDT', market_type='spot', client_order_id='grid-168-1')
-    client._signed_request.assert_not_called()
+@pytest.mark.parametrize('client_class,path', [
+    (GateSpotClient, '/api/v4/spot/orders/t-grid-168-1'),
+    (GateUsdtFuturesClient, '/api/v4/futures/usdt/orders/t-grid-168-1'),
+])
+def test_gate_cancel_recovers_with_exchange_custom_order_id(client_class, path):
+    client = client_class.__new__(client_class)
+    client._signed_request = Mock(return_value={'id': '28201'})
+
+    cancel_grid_order(
+        client,
+        symbol='BTC/USDT',
+        market_type='spot',
+        client_order_id='grid-168-1',
+    )
+
+    expected = {'params': {'currency_pair': 'BTC_USDT'}} if client_class is GateSpotClient else {}
+    client._signed_request.assert_called_once_with('DELETE', path, **expected)
 
 
 def test_heartbeat_uses_a_bounded_dedicated_connection(monkeypatch):

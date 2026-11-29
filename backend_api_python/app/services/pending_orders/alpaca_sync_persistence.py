@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional
 
 from app.utils.db import get_db_connection
+from app.services.strategy_lifecycle import record_pending_order_outcome
 from app.utils.logger import get_logger
 
 
@@ -28,7 +29,7 @@ class AlpacaOrderSyncPersistenceMixin:
                             dispatch_note = 'alpaca_fill_sync:requeued_stale_sync',
                             updated_at = NOW()
                         WHERE status = 'syncing'
-                          AND LOWER(COALESCE(exchange_id, '')) IN ('alpaca', 'tiger', 'webull')
+                          AND LOWER(COALESCE(exchange_id, '')) IN ('alpaca', 'tiger', 'webull', 'forthright')
                           AND updated_at < NOW() - (%s * INTERVAL '1 second')
                         """,
                         (stale_sec,),
@@ -47,7 +48,7 @@ class AlpacaOrderSyncPersistenceMixin:
                                 COALESCE((SELECT SUM(t.amount) FROM qd_strategy_trades t
                                           WHERE t.pending_order_id = pending_orders.id), 0))
                             OR (
-                                status = 'filled'
+                                status IN ('filled', 'cancelled')
                                 AND COALESCE(filled, 0) > 0
                                 AND updated_at < NOW() - (%s * INTERVAL '1 second')
                                 AND EXISTS (
@@ -58,7 +59,7 @@ class AlpacaOrderSyncPersistenceMixin:
                                 )
                             )
                           )
-                      AND LOWER(COALESCE(exchange_id, '')) IN ('alpaca', 'tiger', 'webull')
+                      AND LOWER(COALESCE(exchange_id, '')) IN ('alpaca', 'tiger', 'webull', 'forthright')
                       AND (
                             COALESCE(exchange_order_id, '') <> ''
                             OR COALESCE(client_order_id, '') <> ''
@@ -95,7 +96,7 @@ class AlpacaOrderSyncPersistenceMixin:
                                 COALESCE((SELECT SUM(t.amount) FROM qd_strategy_trades t
                                           WHERE t.pending_order_id = pending_orders.id), 0))
                             OR (
-                                status = 'filled'
+                                status IN ('filled', 'cancelled')
                                 AND COALESCE(filled, 0) > 0
                                 AND updated_at < NOW() - (%s * INTERVAL '1 second')
                                 AND EXISTS (
@@ -106,7 +107,7 @@ class AlpacaOrderSyncPersistenceMixin:
                                 )
                             )
                           )
-                      AND LOWER(COALESCE(exchange_id, '')) IN ('alpaca', 'tiger', 'webull')
+                      AND LOWER(COALESCE(exchange_id, '')) IN ('alpaca', 'tiger', 'webull', 'forthright')
                       AND (COALESCE(exchange_order_id, '') <> '' OR COALESCE(client_order_id, '') <> '')
                     RETURNING *
                     """,
@@ -135,6 +136,8 @@ class AlpacaOrderSyncPersistenceMixin:
     ) -> None:
         with get_db_connection() as db:
             cur = db.cursor()
+            cur.execute("SELECT * FROM pending_orders WHERE id = %s FOR UPDATE", (int(order_id),))
+            previous = cur.fetchone() or {}
             cur.execute(
                 """
                 UPDATE pending_orders
@@ -196,5 +199,7 @@ class AlpacaOrderSyncPersistenceMixin:
                     int(order_id),
                 ),
             )
+            if filled > 0 or exchange_status in {"new", "open", "accepted", "partially_filled", "filled"}:
+                record_pending_order_outcome(cur, previous, accepted=True)
             db.commit()
             cur.close()

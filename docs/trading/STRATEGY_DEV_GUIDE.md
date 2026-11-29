@@ -1,5 +1,7 @@
 # Strategy API V2 Development Guide
 
+> Forthright futures currently support manual trading only. Automated futures strategy execution is disabled; contract specification notes below are retained for future integration.
+
 > Applies to: the current executable QuantDinger strategy contract
 > Audience: first-time strategy authors, indicator-conversion users, and developers targeting both backtest and live execution
 
@@ -158,7 +160,11 @@ A valid response contains <code>valid: true</code> and the manifest. Verify the 
 
 The parser also normalizes selected aliases, such as <code>600519.XSHG</code> to <code>CNStock:600519.SH</code> and <code>BTCUSDT</code> to <code>BTC/USDT</code>.
 
-Broker-listed securities use <code>Market:Symbol</code> as their canonical strategy identity. Do not append a broker or listing venue such as <code>@NASDAQ</code>, <code>@NYSE</code>, <code>@HKEX</code>, or <code>@spot</code> to <code>USStock</code>, <code>HKStock</code>, <code>CNStock</code>, <code>Forex</code>, <code>Futures</code>, or <code>MOEX</code> identifiers. The runtime keeps broker and listing metadata separately for execution. Only exchange-routed <code>Crypto</code> identities carry an <code>@venue:market_type</code> suffix.
+Within an explicit Hong Kong stock context, numeric and HK-prefixed aliases are normalized to five digits plus <code>.HK</code>. Dynamic pool members use this same identity for data, strategy callbacks, deployment validation and execution; duplicate aliases retain their historical membership periods. Public pool source records are not rewritten. This normalization does not apply to Crypto-routed equity products or futures contracts.
+
+This applies to every HKStock universe: Hang Seng (<code>hk_hsi</code>), Hang Seng Tech (<code>hk_tech30</code>), China Enterprises (<code>hk_china_enterprises50</code>), Stock Connect (<code>hk_stock_connect</code>), ETFs (<code>hk_etf</code>), custom pools and watchlists. Pool and index references remain dynamic; use the canonical identifiers returned by <code>get_universe_stocks()</code> / <code>get_index_stocks(...)</code> unchanged for history, factors, positions and orders. Do not strip the prefix/suffix or replace point-in-time constituents with a fixed list. Normalization does not supply missing history or relax live-account eligibility and board-lot requirements. US share classes such as <code>USStock:BRK.B</code> remain unchanged. Catalog underlying metadata may retain <code>00700</code>; it must not replace an exchange product's execution identifier.
+
+Broker-listed securities use <code>Market:Symbol</code> as their canonical strategy identity. Do not append a broker or listing venue such as <code>@NASDAQ</code>, <code>@NYSE</code>, <code>@HKEX</code>, or <code>@spot</code> to <code>USStock</code>, <code>HKStock</code>, <code>CNStock</code>, <code>Forex</code>, <code>Futures</code>, or <code>MOEX</code> identifiers. The runtime keeps broker and listing metadata separately for execution. Ordinary Crypto strategy source uses the product-only suffix <code>@spot</code> or <code>@swap</code>; a live deployment obtains the execution venue from the selected account credential and resolves the matching product there. Use <code>@venue:market_type</code> only when intentionally pinning a venue route or preserving a venue-specific product returned by the catalog. Once present, that explicit venue is part of the data and execution identity and must not be silently changed.
 
 Production strategies should use the full market prefix. Crypto defaults to spot when no market type is present. Only swap instruments can permit contract leverage. Parsing a market name does not by itself guarantee data coverage or live-trading support; see the live venue matrix in Section 18.
 
@@ -363,12 +369,14 @@ Rules:
 
 - <code>weekday</code> is 1–7, with Monday as 1.
 - A monthday past the end of a month resolves to that month's last day.
-- On daily or lower-frequency bars, a specific intraday time does not create a nonexistent bar.
+- In backtests, a specific intraday time does not create a nonexistent daily or lower-frequency bar. Live schedules use a separate wall clock and can run without a new bar, using the latest confirmed data.
 - Prefer <code>callback(context, data)</code>; the runtime also adapts callbacks that accept only context.
 - A portfolio strategy with no registered schedules invokes <code>on_rebalance</code>.
 - Backtests invoke <code>before_trading_start</code> and <code>after_trading_end</code> on every event timestamp. Live sessions invoke <code>before_trading_start</code> only when a newly processed bar enters a new calendar date; the current live runtime does not invoke <code>after_trading_end</code>. Put live-critical close logic in <code>handle_data</code> or a schedule.
 
 Schedule time is interpreted in the live user's configured timezone. If no user timezone is available, the server <code>TZ</code> setting is used, then UTC. Set the user's timezone explicitly and test schedules against exchange sessions. Backtest timestamps follow the supplied market-data clock, so verify timezone alignment before relying on an exact intraday time.
+
+A fresh live session does not catch up earlier schedules. A restored session can process a missed occurrence within five minutes of its scheduled time, including across midnight; older occurrences are skipped. Schedule cursors are persisted even without <code>PERSIST_RUNTIME_STATE</code>. Generated order IDs are scoped to the scheduled occurrence and callback, and portfolio batches use the occurrence time rather than the bar time. User-provided client order IDs retain their existing semantics. During daylight-saving transitions, nonexistent local times move to the first valid time and ambiguous times use the second occurrence. A failed callback discards its evaluation's unsubmitted orders without advancing the schedule cursor; user-state mutations are not rolled back.
 
 ---
 
@@ -384,7 +392,7 @@ Backtests expose only point-in-time-visible data:
 
 This implements “confirm on close, fill at next open” without future leakage. Never use negative shifts or future rows to move execution earlier.
 
-Live sessions process each closed bar once and preserve <code>g</code> state while the session remains alive. Receiving the same bar twice should not duplicate strategy work. Cross-restart state is opt-in as described in Section 9.
+Live sessions process each closed bar once and preserve <code>g</code> state while the session remains alive. Receiving the same bar twice should not duplicate strategy work. Portfolio bar cursors, like schedule cursors, are checkpointed independently of user state so a restored session does not rebalance the same bar again. User <code>g</code> state remains opt-in as described in Section 9. If the checkpoint predates queueing, the durable batch guard still blocks repeat submission; interrupted, unqueued legs require review rather than historical replay.
 
 ### Closed bars versus real-time prices
 
@@ -414,6 +422,8 @@ Common context fields:
 | <code>context.portfolio.total_value</code> | current equity |
 | <code>context.portfolio.positions</code> | current position map |
 | <code>context.data</code> | data view |
+
+In live Strategy API V2 execution, `total_value` uses the deployment's lifetime strategy ledger, including recorded trading costs, funding, broker activities and unrealized P&L. A new runtime run does not reset equity to `starting_cash`. Percentage targets and opening-budget checks use current equity, not the shared exchange account balance. See [strategy equity and shared accounts](LIVE_TRADING_SAFETY.md#strategy-equity-and-shared-accounts) for the accounting boundary.
 
 Use <code>data.current(symbol, field, frequency="1h")</code> for a current visible value, <code>data.history(symbols, count, fields, frequency="4h")</code> for a selected timeframe, and <code>data[symbol]</code> for the driving timeframe's current visible DataFrame.
 
@@ -605,9 +615,18 @@ Common order options:
 | <code>maker_offset_bps</code> | maker-price offset in basis points |
 | <code>protection</code> | protection mapping containing the stop, take-profit, trailing, and time fields below |
 | <code>stop_loss_pct</code> | fixed stop-loss decimal ratio from position cost |
+| <code>stop_loss_price</code> | fixed absolute stop-loss price |
 | <code>take_profit_pct</code> | fixed take-profit decimal ratio from position cost |
+| <code>take_profit_price</code> | fixed absolute take-profit price |
 | <code>trailing_stop_pct</code> | trailing distance from the subsequent position peak/trough |
+| <code>trailing_stop_points</code> | absolute-point trailing distance from the subsequent peak/trough |
 | <code>trailing_activation_pct</code> | profit threshold from position cost that activates trailing |
+| <code>trailing_activation_points</code> | absolute favorable-point move that activates trailing |
+| <code>exit_fraction</code> | one-shot fraction of the current position leg to exit, in <code>(0, 1]</code> |
+| <code>stop_loss_exit_fraction</code> | optional stop-loss-specific exit fraction |
+| <code>take_profit_exit_fraction</code> | optional take-profit-specific exit fraction |
+| <code>trailing_exit_fraction</code> | optional trailing-stop-specific exit fraction |
+| <code>time_limit_exit_fraction</code> | optional time-limit-specific exit fraction |
 | <code>time_limit_seconds</code> | maximum holding time in seconds |
 | <code>trailing_rebase_on_scale_in</code> | whether a same-side scale-in resets trailing state and the holding clock; defaults to <code>True</code> |
 
@@ -664,6 +683,22 @@ order_target_percent(
 )
 ~~~
 
+Protection V2 also supports fixed prices, point trailing, and a one-shot partial exit:
+
+~~~python
+order_target_percent(
+    g.symbol,
+    0.8,
+    reason="absolute_protected_entry",
+    stop_loss_price=96.0,
+    take_profit_price=112.0,
+    trailing_stop_points=2.5,
+    trailing_activation_points=4.0,
+    exit_fraction=0.5,
+    stop_loss_exit_fraction=1.0,
+)
+~~~
+
 A literal mapping is also supported. Inline fields on the same call override matching values in that mapping:
 
 ~~~python
@@ -696,15 +731,32 @@ Parameter contract:
 | Parameter | Unit and range | Behavior |
 | --- | --- | --- |
 | <code>stop_loss_pct</code> | decimal ratio, <code>0..1</code> | long trigger is cost × <code>(1-pct)</code>; short trigger is cost × <code>(1+pct)</code> |
+| <code>stop_loss_price</code> | positive absolute price | must be below entry for a long and above entry for a short |
 | <code>take_profit_pct</code> | decimal ratio, <code>0..5</code> | long trigger is cost × <code>(1+pct)</code>; short trigger is cost × <code>(1-pct)</code> |
+| <code>take_profit_price</code> | positive absolute price | must be above entry for a long and below entry for a short |
 | <code>trailing_stop_pct</code> | decimal ratio, <code>0..1</code> | after activation, follows the highest price for longs and the lowest price for shorts |
+| <code>trailing_stop_points</code> | non-negative absolute points | after activation, trails the favorable extreme by this price distance |
 | <code>trailing_activation_pct</code> | decimal ratio, <code>0..5</code> | favorable move from cost required to activate trailing; activation without a trailing distance creates no protection |
+| <code>trailing_activation_points</code> | non-negative absolute points | favorable absolute move from entry required to activate trailing |
+| <code>exit_fraction</code> | decimal fraction, <code>(0, 1]</code> | exits this fraction of the current leg once; <code>1</code> is a full exit |
+| <code>stop_loss_exit_fraction</code> | decimal fraction, <code>(0, 1]</code> | optional stop-loss override; otherwise inherits <code>exit_fraction</code> |
+| <code>take_profit_exit_fraction</code> | decimal fraction, <code>(0, 1]</code> | optional take-profit override; otherwise inherits <code>exit_fraction</code> |
+| <code>trailing_exit_fraction</code> | decimal fraction, <code>(0, 1]</code> | optional trailing-stop override; otherwise inherits <code>exit_fraction</code> |
+| <code>time_limit_exit_fraction</code> | decimal fraction, <code>(0, 1]</code> | optional time-limit override; otherwise inherits <code>exit_fraction</code> |
 | <code>time_limit_seconds</code> | non-negative integer seconds | exits after the holding limit; <code>0</code> disables it |
 | <code>trailing_rebase_on_scale_in</code> | boolean, default <code>True</code> | <code>True</code> resets trailing extrema, activation, and the holding clock on a same-side scale-in; <code>False</code> preserves an active trail and the original clock |
 
 All pct values are decimal ratios: <code>0.03</code> means 3%, not 0.03% or 3. A value of <code>0</code> disables that rule. The runtime clamps negative and oversized values to the ranges above, but source and AI-generated strategies should provide valid values rather than rely on correction.
 
-Names must be exact. Strategy API V2 does not accept <code>stop_loss</code>, <code>take_profit</code>, <code>stop_price</code>, or <code>take_profit_price</code> as order arguments; they fail with <code>strategyV2.apiCallInvalid:...:unsupportedArgument:...</code>. Fixed absolute-price protection is not currently part of the Strategy API V2 source contract. Use pct protection or implement an explicit strategy-signal exit.
+Names must be exact. Strategy API V2 accepts <code>stop_loss_price</code> and <code>take_profit_price</code>; it does not accept the ambiguous aliases <code>stop_loss</code>, <code>take_profit</code>, or <code>stop_price</code>. Absolute-price and point fields take precedence over their percentage counterparts when both are present. A directionally invalid absolute price is ignored; provide a valid percentage fallback if the entry price is not known when the order is created.
+
+A partial trigger is deliberately one-shot. After its order is filled to the requested remaining position, that trigger is disarmed so repeated price ticks cannot repeatedly reduce the leg; other configured protection reasons remain active. Re-arm the fired trigger explicitly on a later entry or same-side position update. In live mode the pending target quantity and trigger reason are stored in the session snapshot, so a restart does not duplicate the partial exit.
+
+A trigger-specific exit fraction of <code>0</code> inherits <code>exit_fraction</code>; the shared fraction itself must be greater than zero. Invalid or non-finite fractions are rejected, not converted into full exits.
+
+Live partial exits track their client order reference and starting position across restarts. When venue lot-size rounding changes the executable quantity, the runtime waits for a terminal filled order and the corresponding position-ledger update before releasing the pending leg. Rejected or cancelled orders can retry the original remaining-position target; they do not apply the exit fraction again to the reduced position. A full-exit target still requires the position to become flat.
+
+Partial exits and point-based trailing remain runtime-owned. They require the strategy worker and a fresh price feed; they do not continue at the exchange during a service outage. The native-order adapter omits these rules rather than changing their quantity or trailing semantics. Independently configured full-exit stop-loss/take-profit rules remain eligible for native protection where supported; stock brackets remain opt-in. Native and runtime rules use the same absolute-price precedence. Deferred backtest protection orders retain their original remaining-position target, with one attempt per position per bar and one reported trigger event.
 
 <code># @param stop_loss_pct ...</code> only declares a run-panel parameter; it does not enable a stop automatically. A handler must read it and pass it to the entry order:
 
@@ -727,8 +779,13 @@ Backtest behavior:
 - A gap through a protection threshold fills at the available bar open.
 - An intrabar touch fills at the trigger price.
 - If several protections trigger in one bar, conservative mode prioritizes stop-loss, trailing stop, time limit, then take-profit.
+- A partial protection uses the same trigger and gap rules, closes only <code>exit_fraction</code> of the current leg, and then disarms.
 
 Live execution checks the same protection semantics on an independent price clock instead of waiting for the next strategy bar. Protection state can be persisted and restored after a session restart.
+
+For live broker equities, this price clock and trading callbacks only evaluate during regular exchange sessions, including holidays, DST, early closes, and lunch breaks. Off-hours quotes do not latch runtime stop-loss/take-profit exits. At reopening, current prices and positions are evaluated again. Never-submitted orders cannot carry across a close or break; they expire locally instead of being replayed at the next open. Broker-accepted orders, native protection, and unknown submission outcomes continue reconciliation. Crypto execution is unchanged.
+
+Equity protection prices must carry the provider's observation time from the current regular-session segment, within `EQUITY_QUOTE_MAX_AGE_MINUTES` and not in the future. Configure this in System Settings → Live Trading: an integer from 1 to 60 minutes, default 16; restart trading/runtime workers after saving. The default accepts 15-minute delayed feeds, whose prices can delay local exits and differ from execution prices. Receipt-cache expiry uses the same equity window; cache hits never renew the provider timestamp. Missing, expired, out-of-session or untimed prices cannot trigger automatic exits; the runtime resumes when usable quotes return. An unchanged price is valid if its timestamp meets the policy. Daily equity rebalance checks use the same rule; historical bars, crypto and signal mode are unchanged.
 
 ---
 
@@ -738,7 +795,7 @@ Only a static universe consisting entirely of Crypto swap instruments may declar
 
 ~~~python
 def initialize(context):
-    g.symbol = "Crypto:BTC/USDT@okx:swap"
+    g.symbol = "Crypto:BTC/USDT@swap"
     context.set_universe([g.symbol])
     context.subscribe(frequency="1h")
     context.allow_leverage(max_leverage=5)
@@ -776,7 +833,7 @@ Maintains independent long and short swap legs in exchange hedge mode.
 
 
 def initialize(context):
-    g.symbol = "Crypto:BTC/USDT@okx:swap"
+    g.symbol = "Crypto:BTC/USDT@swap"
     context.set_universe([g.symbol])
     context.subscribe(frequency="1h")
     context.set_warmup(60)
@@ -1015,7 +1072,9 @@ Current live-account boundaries:
 | Exchange equity perpetuals | Binance, OKX, Bitget, Bybit, Gate | <code>stock_perpetual / swap / swap</code>; derivative exposure, Crypto swap direction/leverage rules, and exact native contract required |
 | Binance bStocks | Binance | <code>tokenized_equity / spot / spot</code>; exact catalog symbol such as <code>NVDAB/USDT</code>, ordinary spot order semantics, and no leverage |
 | Unverified exchange equities | HTX | rejected until authoritative product metadata and an execution API family are verified |
-| USStock | Alpaca, IBKR | current broker policy is long-only |
+| USStock | Alpaca, IBKR, Tiger, Webull, Forthright | current broker policy is long-only |
+| HKStock | Tiger, Forthright | long-only |
+| Futures | none | automated strategy execution is disabled; Forthright manual trading only |
 | Other parsed markets | none | backtest/data availability does not imply live support |
 
 Mixed-market live deployment is unsupported. Other markets cannot be forced through a mismatched credential. A live allocation must also keep a compatible quote/settlement currency and API family; do not combine HKD Gate direct equities with USDT equity perpetuals merely because both refer to Hong Kong companies.
@@ -1032,7 +1091,7 @@ Mixed-market live deployment is unsupported. Other markets cannot be forced thro
 | <code>advanced</code> | records <code>account position - strategy position</code> after explicit confirmation | strategy inventory may coexist with that floor; any later unknown delta pauses entries/adds again |
 
 - Drift pauses same-side opens/adds only. The first state transition logs account, strategy, protected, and unknown quantities; an unchanged blocked state does not spam duplicate logs.
-- Grid strategies run the same ownership check on every resting-order sync. Drift cancels unfilled entry orders on that leg. If the account is below its protected allocation or the protection ledger cannot be verified, potentially oversized exits are also cancelled and rebuilt from strategy inventory, existing exits, and the protected floor.
+- Grid strategies run the same ownership check on every resting-order sync. Drift or an unavailable ownership snapshot cancels unfilled entry orders on that leg. Confirmed exit, stop-loss, take-profit, and reduce-only orders remain in place while account truth is unavailable. Potentially oversized exits are cancelled and rebuilt only when a fresh snapshot proves that the account is below its strategy or protected allocation.
 - Closes/reductions remain available but are capped by the strategy ledger, actual exchange inventory, and protected baseline. They can never cross protected manual inventory, and are not a tool for absorbing an unknown delta.
 - The Ownership & Repair page exposes <code>protect_manual</code> (record the current delta and enable advanced mode), <code>strict_mode</code> (clear the floor and return to strict mode), and <code>recheck</code> (refresh and reconcile). These actions update ownership records only and never trade automatically.
 - Advanced coexistence is QuantDinger ledger isolation, not physical venue isolation. Spot inventory still shares the account balance; same-side derivatives still share venue entry price, margin, and liquidation risk.
@@ -1049,6 +1108,37 @@ Use signal mode first to validate notifications, signal frequency, and state res
 ## 19. Sandbox and common failures
 
 Strategy source runs in a safe execution environment. File, network, database, process, dynamic execution, reflection, and unsafe imports are prohibited.
+
+Manifest discovery and runtime callbacks use separate credential-free processes. A backtest receives an immutable market-data snapshot and exits when the run completes. A live deployment owns one persistent process for its callbacks and serializable strategy state. These processes receive market frames, strategy parameters, risk settings, and order-status snapshots only; they do not receive database handles, exchange credentials, application secrets, or an order-submission client. Callback results cross the boundary as validated order intents, and the trusted trading worker remains responsible for account checks, reconciliation, fencing, and exchange submission.
+
+On Linux, the runtime process also applies fail-closed filesystem and syscall restrictions before loading strategy handlers. If the kernel boundary cannot be activated, the strategy does not run. Callback timeouts terminate the isolated process rather than leaving untrusted code in the API, backtest, evaluator, or trading process.
+
+The execution stages are deliberately separate:
+
+| Stage | Process lifetime | Data admitted to the process | Result returned to the trusted host |
+| --- | --- | --- | --- |
+| Manifest discovery | one disposable process per source inspection | source text and fixed discovery helpers | instruments, subscriptions, schedules, handler names, and metadata |
+| Backtest | one disposable process per run | validated source, serialized market frames, parameters, execution assumptions, and instrument rules | report data, fills, logs, and serializable state |
+| Live callbacks | one persistent process per running deployment | incremental market frames, parameters, risk settings, strategy-owned positions, and order-status snapshots | validated order intents, logs, and serializable state |
+
+The sandbox is not an order gateway. It cannot open an exchange session, query the database, decrypt a credential, or submit an order. The trading worker independently applies ownership, balance, instrument, account-mode, reconciliation, risk, lease, and fencing checks before an intent can reach an exchange.
+
+Only serializable strategy state is durable. Use <code>g</code> and <code>PERSIST_RUNTIME_STATE</code> for state that must survive a restart. Open files, sockets, threads, database objects, imported process state, and objects that cannot cross the JSON transport boundary are unsupported. A sandbox timeout, protocol failure, or kernel-isolation failure is an execution failure; QuantDinger does not fall back to running the callback in a trusted application process.
+
+The official deployment defaults are:
+
+| Setting | Default | Purpose |
+| --- | ---: | --- |
+| <code>STRATEGY_RUNTIME_SANDBOX_TIMEOUT_SECONDS</code> | <code>120</code> | complete live sandbox request timeout, bounded to 2–300 seconds |
+| <code>STRATEGY_RUNTIME_SANDBOX_MEMORY_MB</code> | <code>2048</code> | live callback-process address-space limit |
+| <code>STRATEGY_BACKTEST_SANDBOX_TIMEOUT_SECONDS</code> | <code>900</code> | complete isolated backtest timeout |
+| <code>STRATEGY_BACKTEST_SANDBOX_MEMORY_MB</code> | <code>4096</code> | isolated backtest address-space limit |
+
+The live request budget covers frame decoding, runtime preparation, all callbacks invoked by that request, and response generation. Market-data fetching happens in the trusted host before the request. The budget is not a per-symbol or per-handler allowance. The retired <code>STRATEGY_SCRIPT_CALLBACK_TIMEOUT_SEC</code> setting is ignored. Missing, empty, non-numeric, or non-finite values use the 120-second default. Distributed evaluation and startup waits allow at least this budget plus 30 seconds, so their outer deadline cannot cut short the sandbox request.
+
+A timeout or terminated sandbox stops the deployment with the original failure and operation name. The owner does not retry a dead process or replay a partially completed callback. Restart requires a new session and the usual state and position reconciliation. Increasing the budget does not disable isolation or the deadline; measure large-universe strategies on the deployment host before adjusting it.
+
+Untrusted strategy execution is supported through the official Linux-based deployment. The runtime currently requires a supported <code>x86_64</code> or <code>aarch64</code> Linux kernel with seccomp and Landlock. Native Windows or macOS development may still use the UI and supporting services, but it must not bypass a fail-closed sandbox error or enable in-process execution. Operators should not add secret environment variables, credential files, host sockets, or broad application-tree mounts to a sandbox process.
 
 The following exact identifiers are reserved sandbox capabilities and cannot be called, referenced as values, passed as callbacks, or reused as strategy variable/function names: <code>eval</code>, <code>exec</code>, <code>compile</code>, <code>__import__</code>, <code>getattr</code>, <code>setattr</code>, <code>delattr</code>, <code>globals</code>, <code>vars</code>, <code>dir</code>, <code>breakpoint</code>, <code>open</code>, <code>input</code>, <code>exit</code>, <code>quit</code>, <code>chr</code>, and <code>format</code>. Matching is by complete identifier, not by substring: descriptive names such as <code>open_long</code>, <code>open_position</code>, <code>format_signal</code>, and <code>dir_value</code> remain valid.
 

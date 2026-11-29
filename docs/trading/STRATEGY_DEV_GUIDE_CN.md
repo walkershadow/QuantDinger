@@ -1,5 +1,7 @@
 # Strategy API V2 策略开发指南
 
+> 当前方德期货仅开放手动交易；期货自动策略下单暂时关闭。下文点值与合约映射说明保留供后续接入。
+
 > 适用范围：当前 QuantDinger 可执行策略契约 Strategy API V2
 > 面向读者：第一次编写策略的用户、指标转策略用户，以及需要同时覆盖回测与实盘的策略开发者
 
@@ -160,7 +162,11 @@ Content-Type: application/json
 
 系统也会规范化部分别名，例如 <code>600519.XSHG</code> → <code>CNStock:600519.SH</code>、<code>BTCUSDT</code> → <code>BTC/USDT</code>。
 
-券商交易的证券统一使用 <code>Market:Symbol</code> 作为策略层规范身份。<code>USStock</code>、<code>HKStock</code>、<code>CNStock</code>、<code>Forex</code>、<code>Futures</code> 和 <code>MOEX</code> 标的后面不要添加 <code>@NASDAQ</code>、<code>@NYSE</code>、<code>@HKEX</code> 或 <code>@spot</code>。运行时会把券商、上市地点等执行元数据单独保存。只有通过交易所路由的 <code>Crypto</code> 身份才携带 <code>@venue:market_type</code> 后缀。
+在明确的港股市场上下文中，纯数字和 HK 前缀别名会统一为五位数字加 <code>.HK</code>。动态股票池成分在行情、策略回调、部署校验和执行中使用同一标识，重复别名合并时保留历史成分区间，不改写公共股票池的原始记录。该规范化不适用于 Crypto 通道的股票产品或期货合约。
+
+该规则覆盖所有 HKStock 股票池：恒生指数（<code>hk_hsi</code>）、恒生科技（<code>hk_tech30</code>）、国企指数（<code>hk_china_enterprises50</code>）、港股通（<code>hk_stock_connect</code>）、ETF（<code>hk_etf</code>）、自定义池及自选列表。股票池和指数仍按时间解析成分；历史行情、因子、持仓和下单均原样使用 <code>get_universe_stocks()</code> / <code>get_index_stocks(...)</code> 返回的规范标识，不截掉市场前缀或 <code>.HK</code>，也不将当前成分硬编码为固定列表。统一标识不会补造历史数据、放宽券商支持范围或绕过每手股数校验。<code>USStock:BRK.B</code> 等美股类别代码保持不变。产品目录的底层股票元数据可以保留 <code>00700</code>，但不能用它替换交易所产品的执行标识。
+
+券商交易的证券统一使用 <code>Market:Symbol</code> 作为策略层规范身份。<code>USStock</code>、<code>HKStock</code>、<code>CNStock</code>、<code>Forex</code>、<code>Futures</code> 和 <code>MOEX</code> 标的后面不要添加 <code>@NASDAQ</code>、<code>@NYSE</code>、<code>@HKEX</code> 或 <code>@spot</code>。运行时会把券商、上市地点等执行元数据单独保存。普通 Crypto 策略源码只使用产品类型后缀 <code>@spot</code> 或 <code>@swap</code>；创建实盘部署时由所选账户凭证提供执行交易所，平台再解析该交易所上的对应产品。只有主动锁定交易所路由，或保留产品目录返回的交易所专属产品时，才使用 <code>@venue:market_type</code>。一旦源码显式指定交易所，该交易所就是数据和执行身份的一部分，系统不能静默替换。
 
 为避免歧义，生产策略应写完整市场前缀。Crypto 未写市场类型时默认为 spot。只有 swap 可以启用合约杠杆。能够解析市场名称并不代表一定有数据或支持实盘，实盘支持范围见第 18 节。
 
@@ -365,12 +371,14 @@ def initialize(context):
 
 - <code>weekday</code> 使用 1–7，1 为星期一。
 - 月度日期超出当月天数时会落在当月最后一天。
-- 日线及更低频率下，具体 <code>time</code> 不用于制造不存在的盘中 bar。
+- 回测中，日线及更低频率下的具体 <code>time</code> 不用于制造不存在的盘中 bar。实盘定时任务使用独立时钟，无新 bar 时也可使用最新已确认数据执行。
 - 回调推荐签名为 <code>callback(context, data)</code>；运行时也会适配只接收 context 的函数。
 - portfolio 策略如果没有定时任务，会调用 <code>on_rebalance</code>。
 - 回测会在每个事件时间戳调用 <code>before_trading_start</code> 和 <code>after_trading_end</code>。实盘只会在新处理的 bar 进入新日历日期时调用 <code>before_trading_start</code>；当前实盘运行时不会调用 <code>after_trading_end</code>。实盘关键收盘逻辑应放在 <code>handle_data</code> 或定时任务中。
 
 实盘定时任务按用户配置的时区解释。如果用户没有设置时区，则依次回退到服务器 <code>TZ</code> 和 UTC。应明确设置用户时区，并按交易所交易时段验证调度。回测时间来自行情数据时钟，依赖精确盘中时间前必须确认回测与实盘时区一致。
+
+实盘定时任务使用独立时钟，即使没有新 K 线也能使用最新已确认的数据执行；回测不会为日线等低频数据虚构盘中 K 线。全新会话不会补执行此前的计划；恢复已有会话时，只在计划时间后的五分钟内补执行，包含跨午夜的情况，过期计划跳过。即使未开启 <code>PERSIST_RUNTIME_STATE</code>，也会保存定时执行游标。自动生成的订单编号按计划发生时间和回调区分，组合调仓批次按计划发生时间区分，不再共用日 K 线时间；用户自定义客户端订单编号保持原有语义。夏令时切换中，不存在的本地时间顺延至首个有效时间，重复时间使用第二次出现。回调失败时丢弃本次求值中未提交的订单，不推进定时游标；用户状态的修改不会自动回滚。
 
 ---
 
@@ -386,7 +394,7 @@ def initialize(context):
 
 因此，“收盘确认、下一开盘成交”是默认的无未来执行模型。不要用负 shift 或未来行把成交提前。
 
-实盘会对每根已收盘 bar 只处理一次，并在当前会话存活期间保留 <code>g</code> 状态。重复收到同一根 bar 不应重复触发策略。跨重启状态需要显式开启，见第 9 节。
+实盘会对每根已收盘 bar 只处理一次，并在当前会话存活期间保留 <code>g</code> 状态。重复收到同一根 bar 不应重复触发策略。组合策略的 K 线游标与定时游标一样，独立于用户状态保存，恢复会话时不会再次调仓同一根 K 线。用户 <code>g</code> 状态仍需显式开启，见第 9 节。如果检查点早于订单入队，数据库批次保护仍会阻止重复提交；中断时未入队的部分需要核查，不重放历史订单。
 
 ### 已完成 K 线与实时价格的边界
 
@@ -416,6 +424,8 @@ def initialize(context):
 | <code>context.portfolio.total_value</code> | 当前总权益 |
 | <code>context.portfolio.positions</code> | 当前持仓字典 |
 | <code>context.data</code> | 数据视图 |
+
+Strategy API V2 实盘中的 `total_value` 按部署的历史累计策略账本计算，包含已记录的交易费用、资金费、经纪商流水和浮动盈亏。新的运行批次不会把净值恢复为 `starting_cash`。百分比目标和开仓预算检查使用当前策略净值，而非共用交易所账户的余额。核算边界见[策略净值与共用账户](LIVE_TRADING_SAFETY_CN.md#策略净值与共用账户)。
 
 <code>data.current(symbol, field, frequency="1h")</code> 读取当前可见值；<code>data.history(symbols, count, fields, frequency="4h")</code> 读取指定周期历史；<code>data[symbol]</code> 返回驱动周期的当前可见 DataFrame。
 
@@ -607,9 +617,18 @@ order_target_percent(
 | <code>maker_offset_bps</code> | maker 价格偏移，单位为基点 |
 | <code>protection</code> | 保护参数映射；可包含本节列出的止损、止盈、追踪和时间字段 |
 | <code>stop_loss_pct</code> | 相对持仓成本的固定止损小数比率 |
+| <code>stop_loss_price</code> | 固定绝对止损价 |
 | <code>take_profit_pct</code> | 相对持仓成本的固定止盈小数比率 |
+| <code>take_profit_price</code> | 固定绝对止盈价 |
 | <code>trailing_stop_pct</code> | 相对持仓后续峰值/谷值的追踪距离 |
+| <code>trailing_stop_points</code> | 相对后续峰值/谷值的绝对点数追踪距离 |
 | <code>trailing_activation_pct</code> | 相对持仓成本的追踪激活盈利阈值 |
+| <code>trailing_activation_points</code> | 激活追踪所需的绝对有利点数 |
+| <code>exit_fraction</code> | 单次退出当前持仓腿的比例，范围 <code>(0, 1]</code> |
+| <code>stop_loss_exit_fraction</code> | 可选的止损专用退出比例 |
+| <code>take_profit_exit_fraction</code> | 可选的止盈专用退出比例 |
+| <code>trailing_exit_fraction</code> | 可选的移动止损专用退出比例 |
+| <code>time_limit_exit_fraction</code> | 可选的持仓时限专用退出比例 |
 | <code>time_limit_seconds</code> | 持仓最长保留秒数 |
 | <code>trailing_rebase_on_scale_in</code> | 同方向加仓时是否重置追踪状态和持仓计时，默认 <code>True</code> |
 
@@ -666,6 +685,22 @@ order_target_percent(
 )
 ~~~
 
+Protection V2 还支持绝对价格、点数移动止损和单次部分退出：
+
+~~~python
+order_target_percent(
+    g.symbol,
+    0.8,
+    reason="absolute_protected_entry",
+    stop_loss_price=96.0,
+    take_profit_price=112.0,
+    trailing_stop_points=2.5,
+    trailing_activation_points=4.0,
+    exit_fraction=0.5,
+    stop_loss_exit_fraction=1.0,
+)
+~~~
+
 也可以使用一个字面量映射；同一次调用中的内联字段会覆盖映射中的同名字段：
 
 ~~~python
@@ -698,15 +733,32 @@ set_default_protection(
 | 参数 | 单位和范围 | 行为 |
 | --- | --- | --- |
 | <code>stop_loss_pct</code> | 小数比率，<code>0..1</code> | 多头触发价为成本价 × <code>(1-pct)</code>，空头为成本价 × <code>(1+pct)</code> |
+| <code>stop_loss_price</code> | 正数绝对价格 | 多头必须低于入场成本，空头必须高于入场成本 |
 | <code>take_profit_pct</code> | 小数比率，<code>0..5</code> | 多头触发价为成本价 × <code>(1+pct)</code>，空头为成本价 × <code>(1-pct)</code> |
+| <code>take_profit_price</code> | 正数绝对价格 | 多头必须高于入场成本，空头必须低于入场成本 |
 | <code>trailing_stop_pct</code> | 小数比率，<code>0..1</code> | 激活后，多头跟随最高价、空头跟随最低价 |
+| <code>trailing_stop_points</code> | 非负绝对点数 | 激活后，按该价格距离跟随有利峰值/谷值 |
 | <code>trailing_activation_pct</code> | 小数比率，<code>0..5</code> | 从成本价开始计算的盈利激活阈值；只有它而没有追踪距离不会产生保护 |
+| <code>trailing_activation_points</code> | 非负绝对点数 | 从入场价开始计算的有利移动激活阈值 |
+| <code>exit_fraction</code> | 小数比例，<code>(0, 1]</code> | 单次退出当前持仓腿的该比例；<code>1</code> 表示全部退出 |
+| <code>stop_loss_exit_fraction</code> | 小数比例，<code>(0, 1]</code> | 可选止损覆盖值；未设置时继承 <code>exit_fraction</code> |
+| <code>take_profit_exit_fraction</code> | 小数比例，<code>(0, 1]</code> | 可选止盈覆盖值；未设置时继承 <code>exit_fraction</code> |
+| <code>trailing_exit_fraction</code> | 小数比例，<code>(0, 1]</code> | 可选移动止损覆盖值；未设置时继承 <code>exit_fraction</code> |
+| <code>time_limit_exit_fraction</code> | 小数比例，<code>(0, 1]</code> | 可选持仓时限覆盖值；未设置时继承 <code>exit_fraction</code> |
 | <code>time_limit_seconds</code> | 非负整数秒 | 达到持仓时限后退出；<code>0</code> 表示关闭 |
 | <code>trailing_rebase_on_scale_in</code> | 布尔值，默认 <code>True</code> | <code>True</code> 在同方向加仓时重置追踪峰谷、激活状态和持仓计时；<code>False</code> 保留已经激活的追踪状态和原计时 |
 
 所有 pct 都是小数比率：<code>0.03</code> 表示 3%，不是 0.03% 或 3。<code>0</code> 会关闭相应规则。运行时会把负值归零并把过大值限制到上表范围，但策略源码和 AI 生成结果不应依赖这种纠正；应直接提供范围内的值。
 
-字段名必须精确。Strategy API V2 不接受 <code>stop_loss</code>、<code>take_profit</code>、<code>stop_price</code> 或 <code>take_profit_price</code> 作为订单参数；这些写法会以 <code>strategyV2.apiCallInvalid:...:unsupportedArgument:...</code> 拒绝。固定绝对价格保护目前不是 Strategy API V2 的源码契约，应改用 pct 保护，或在策略信号逻辑中显式退出。
+字段名必须精确。Strategy API V2 接受 <code>stop_loss_price</code> 和 <code>take_profit_price</code>，但不接受含义不清的 <code>stop_loss</code>、<code>take_profit</code> 或 <code>stop_price</code> 别名。绝对价格/点数字段与对应 pct 字段同时存在时，绝对字段优先。方向不合法的绝对价不会触发；如果创建订单时还不知道入场价，应同时提供合法的 pct 回退值。
+
+部分保护采用保守的“一次触发”语义。订单成交到目标剩余仓位后，已触发的规则会解除，连续价格 Tick 不会反复减仓；同一保护中的其他止损、止盈、移动止损或时间规则仍保持有效。需要重新启用已触发规则时，应在新的开仓或同方向仓位更新中显式附加。实盘会把待完成的目标仓位和触发原因写入会话快照，重启后不会重复提交同一笔部分退出。
+
+触发原因专属的退出比例为 <code>0</code> 时继承 <code>exit_fraction</code>；共享退出比例本身必须大于零。非法或非有限的比例会被拒绝，不会自动变成全仓退出。
+
+实盘部分退出会跨重启保存订单引用和起始仓位。交易所数量步长导致可执行数量取整时，运行时须同时确认订单已全部成交、对应持仓账本已更新，才解除该持仓腿的等待状态。拒单或撤单后重试仍沿用最初的剩余仓位目标，不会对已减少的持仓再次套用退出比例。全仓退出仍须确认仓位归零。
+
+部分退出和点数追踪由运行时执行，依赖策略工作进程和新鲜行情；服务中断时，这些规则不会在交易所继续执行。原生订单适配器会跳过无法准确表达的规则，不会擅自改变退出数量或追踪含义。独立配置的全仓止损/止盈仍可在支持的交易所挂原生保护单，股票券商的原生保护仍需显式开启。原生单与运行时采用相同的绝对价格优先级。回测中的延迟保护订单保留最初的目标剩余仓位，每个仓位在每根 K 线只尝试一次，并只记录一次触发事件。
 
 <code># @param stop_loss_pct ...</code> 只会声明运行面板参数，不会自动启用止损。处理器必须读取它并传给开仓订单：
 
@@ -729,8 +781,13 @@ def handle_data(context, data):
 - 跳空越过保护价时按可成交的 bar 开盘价处理。
 - bar 内触发按触发价处理。
 - 同一 bar 同时触发多个保护时，默认 conservative 模式优先止损，再追踪止损、时间限制、止盈。
+- 部分保护沿用相同的触发与跳空规则，只退出当前持仓腿的 <code>exit_fraction</code>，随后解除。
 
 实盘使用独立价格时钟检查同样的保护语义，不必等待下一根策略 bar。保护状态会保存并可在会话重启后恢复。
+
+券商股票实盘的价格保护和交易回调只在交易所常规交易时段求值，包含节假日、夏令时、提前收盘和午休规则。盘外报价不会锁定运行时止盈止损；开盘后按最新价格与持仓重新判断。尚未提交的订单不能跨收盘或午休补发，会在本地失效。券商已经接受的订单、原生保护单和提交结果未知的订单仍继续对账。本规则不改变加密货币交易。
+
+股票实盘报价必须携带行情源的原始时间，属于当前连续交易时段，且不晚于当前时间、距当前不超过 `EQUITY_QUOTE_MAX_AGE_MINUTES`。在“系统设置 → 实盘交易 → 报价最大允许延迟（分钟）”中设置，范围为 1–60 的整数，默认 16 分钟；保存后需重启交易及策略运行 Worker。默认值允许使用 15 分钟延迟行情，但延迟价格可能导致本地止盈止损触发滞后，并与实际成交价不同。股票接收缓存使用相同有效期，命中缓存不会刷新行情源时间。缺少时间、过期或上一交易时段的报价不参与自动止盈止损和日线调仓，待有效报价恢复后重新判断。正常休市不因此标记为行情异常；回测、加密货币和仅通知模式的规则不变。
 
 ---
 
@@ -740,7 +797,7 @@ def handle_data(context, data):
 
 ~~~python
 def initialize(context):
-    g.symbol = "Crypto:BTC/USDT@okx:swap"
+    g.symbol = "Crypto:BTC/USDT@swap"
     context.set_universe([g.symbol])
     context.subscribe(frequency="1h")
     context.allow_leverage(max_leverage=5)
@@ -778,7 +835,7 @@ Maintains independent long and short swap legs in exchange hedge mode.
 
 
 def initialize(context):
-    g.symbol = "Crypto:BTC/USDT@okx:swap"
+    g.symbol = "Crypto:BTC/USDT@swap"
     context.set_universe([g.symbol])
     context.subscribe(frequency="1h")
     context.set_warmup(60)
@@ -1017,7 +1074,9 @@ def rebalance(context, data):
 | 交易所股票永续 | Binance、OKX、Bitget、Bybit、Gate | <code>stock_perpetual / swap / swap</code>；属于衍生品，遵守 Crypto swap 方向和杠杆规则，必须使用准确原生合约 |
 | Binance bStocks | Binance | <code>tokenized_equity / spot / spot</code>；必须使用目录中的准确交易对（如 <code>NVDAB/USDT</code>），按普通现货下单且不可使用杠杆 |
 | 未验证交易所股票 | HTX | 在权威产品元数据和执行 API family 验证完成前拒绝 |
-| USStock | Alpaca、IBKR | 当前券商策略按 long-only |
+| USStock | Alpaca、IBKR、Tiger、Webull、方德 | 当前券商策略按 long-only |
+| HKStock | Tiger、方德 | 仅做多 |
+| Futures | 无 | 自动策略下单暂未开放；方德仅支持手动交易 |
 | 其他可解析市场 | 暂无 | 可回测或有数据不等于支持实盘 |
 
 混合市场 live 不支持，其他市场不能强行用不匹配的凭证部署。一个实盘资金分配还必须保持兼容的计价/结算币种和 API family；例如不能因为底层都是港股公司，就把 HKD Gate 直接股票和 USDT 股票永续放进同一资金池。
@@ -1034,7 +1093,7 @@ def rebalance(context, data):
 | <code>advanced</code> | 用户确认时记录 <code>账户仓位 - 策略仓位</code> | 策略可以与该保护基线共存；后续产生新的未知差额时仍暂停开仓/加仓 |
 
 - 漂移只暂停同方向的新开仓和加仓，并在状态首次变化时记录一次包含账户、策略、保护和未知数量的日志；相同状态不会反复刷日志。
-- 网格策略会在每次挂单同步时执行同一归属核对。发生漂移会撤销该持仓腿尚未成交的 entry 挂单；账户低于保护分配或无法确认保护账本时，也会撤销可能超量的 exit 挂单，再按策略仓位、已有退出挂单和保护基线重新计算安全退出数量。
+- 网格策略会在每次挂单同步时执行同一归属核对。发生漂移或暂时无法取得归属快照时，会撤销该持仓腿尚未成交的 entry 挂单；在账户真实状态不可用期间，已经确认的 exit、止损、止盈和 reduce-only 保护单继续保留。只有新鲜快照明确证明账户低于策略分配或保护分配时，才会撤销可能超量的 exit 挂单并重新计算安全退出数量。
 - 平仓和减仓保持可用，但数量同时受策略账本、交易所实际仓位和用户保护基线约束，绝不会越过保护仓位。平仓不是修复未知差额的工具。
 - “持仓归属与修复”页面提供：<code>protect_manual</code>（把当前差额设为用户保护基线并启用高级共存）、<code>strict_mode</code>（清除基线并恢复严格模式）和 <code>recheck</code>（重新拉取并核对）。这些动作只修改归属记录，不会自动开仓或平仓。
 - 高级共存是 QuantDinger 的账本隔离，不是交易所物理隔离。现货同币种仍共享账户余额；合约同方向仓位仍共享交易所均价、保证金和强平风险。
@@ -1051,6 +1110,37 @@ def rebalance(context, data):
 ## 19. 安全限制和常见失败
 
 策略运行在安全执行环境中。禁止文件、网络、数据库、进程、动态执行、反射和不安全导入。
+
+清单发现与运行时回调分别在无凭证的独立进程中执行。一次回测只接收不可变行情快照，运行结束后进程退出；每个实盘部署拥有一个持续运行的回调进程，用于保存可序列化策略状态。隔离进程只接收行情帧、策略参数、风险设置和订单状态快照，不接收数据库连接、交易所凭证、应用密钥或下单客户端。回调结果以经过校验的订单意图返回，可信交易进程继续负责账户校验、对账、fencing 和交易所下单。
+
+在 Linux 上，系统会在加载策略处理器前启用失败即关闭的文件系统与系统调用限制；内核隔离无法启用时，策略不会运行。回调超时会终止对应隔离进程，不会让不受信任代码继续留在 API、回测、策略评估或交易进程中。
+
+各执行阶段有意采用不同进程边界：
+
+| 阶段 | 进程生命周期 | 允许进入进程的数据 | 返回可信宿主的结果 |
+| --- | --- | --- | --- |
+| 清单发现 | 每次源码检查使用一个一次性进程 | 源码和固定发现助手 | 标的、订阅、调度、处理函数名称和元数据 |
+| 回测 | 每次运行使用一个一次性进程 | 已校验源码、序列化行情、参数、成交假设和标的规则 | 报告数据、成交、日志和可序列化状态 |
+| 实盘回调 | 每个运行中部署使用一个持久进程 | 增量行情、参数、风险设置、策略自有仓位和订单状态快照 | 经校验的订单意图、日志和可序列化状态 |
+
+沙箱不是下单网关。它不能建立交易所会话、查询数据库、解密凭证或直接提交订单。订单意图到达交易所前，交易工作进程仍会独立执行归属、余额、标的、账户模式、对账、风控、租约和 fencing 校验。
+
+只有可序列化的策略状态能够持久化。需要跨重启保存的状态应使用 <code>g</code> 和 <code>PERSIST_RUNTIME_STATE</code>。文件、Socket、线程、数据库对象、导入进程状态以及不能通过 JSON 传输边界的对象都不受支持。沙箱超时、协议失败或内核隔离失败都属于执行失败；QuantDinger 不会降级为在可信应用进程内运行回调。
+
+官方部署默认值如下：
+
+| 配置项 | 默认值 | 作用 |
+| --- | ---: | --- |
+| <code>STRATEGY_RUNTIME_SANDBOX_TIMEOUT_SECONDS</code> | <code>120</code> | 完整实盘沙箱请求的超时，限制在 2–300 秒 |
+| <code>STRATEGY_RUNTIME_SANDBOX_MEMORY_MB</code> | <code>2048</code> | 实盘回调进程地址空间上限 |
+| <code>STRATEGY_BACKTEST_SANDBOX_TIMEOUT_SECONDS</code> | <code>900</code> | 完整隔离回测超时 |
+| <code>STRATEGY_BACKTEST_SANDBOX_MEMORY_MB</code> | <code>4096</code> | 隔离回测地址空间上限 |
+
+实盘请求预算包含行情数据解码、运行环境准备、本次请求触发的所有回调及响应生成。行情拉取由可信宿主在请求之前完成。该预算不是每个标的或每个回调分别拥有的时间。旧配置 <code>STRATEGY_SCRIPT_CALLBACK_TIMEOUT_SEC</code> 已停用，不再参与计算。新配置缺失、为空、非数字或非有限值时使用默认 120 秒。分布式求值和启动等待至少使用沙箱预算再加 30 秒，避免外层等待提前截断沙箱请求。
+
+超时或沙箱进程终止后，部署会停止并保留首次失败原因和操作名称，不再重试已退出的进程，也不会重放执行到一半的回调。重新启动需要创建新会话并完成正常的状态与持仓对账。增加预算不会关闭隔离或超时保护；大型组合应在部署主机上测量耗时后再调整。
+
+不受信任策略执行应使用官方 Linux 部署。当前运行时要求支持 seccomp 和 Landlock 的 <code>x86_64</code> 或 <code>aarch64</code> Linux 内核。Windows 或 macOS 原生开发仍可使用 UI 和其他服务，但不能绕过失败关闭的沙箱错误，也不能重新启用进程内执行。运营者不得向沙箱进程添加密钥环境变量、凭证文件、宿主机 Socket 或宽泛的应用目录挂载。
 
 以下完整标识符属于沙箱保留能力，不能被调用、作为值引用、作为回调传递，也不要复用为策略变量名或函数名：<code>eval</code>、<code>exec</code>、<code>compile</code>、<code>__import__</code>、<code>getattr</code>、<code>setattr</code>、<code>delattr</code>、<code>globals</code>、<code>vars</code>、<code>dir</code>、<code>breakpoint</code>、<code>open</code>、<code>input</code>、<code>exit</code>、<code>quit</code>、<code>chr</code> 和 <code>format</code>。校验按完整标识符匹配，不按子字符串匹配；<code>open_long</code>、<code>open_position</code>、<code>format_signal</code>、<code>dir_value</code> 等描述性名称仍然合法。
 

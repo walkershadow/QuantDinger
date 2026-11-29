@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import hashlib
 import math
 import calendar
 from dataclasses import dataclass, field, replace
@@ -47,6 +48,8 @@ _PROTECTION_EXIT_REASONS = frozenset({
     "time_limit",
 })
 
+_LIVE_SCHEDULE_GRACE = pd.Timedelta(minutes=5)
+
 _ORDER_OPTION_NAMES = frozenset({
     "client_order_id",
     "execution_algo",
@@ -59,11 +62,20 @@ _ORDER_OPTION_NAMES = frozenset({
     "protection",
     "reason",
     "stop_loss_pct",
+    "stop_loss_price",
     "take_profit_pct",
+    "take_profit_price",
+    "exit_fraction",
+    "stop_loss_exit_fraction",
+    "take_profit_exit_fraction",
+    "trailing_exit_fraction",
+    "time_limit_exit_fraction",
     "time_limit_seconds",
     "trailing_activation_pct",
+    "trailing_activation_points",
     "trailing_rebase_on_scale_in",
     "trailing_stop_pct",
+    "trailing_stop_points",
     "type",
 })
 
@@ -265,6 +277,7 @@ class StrategyRuntimeContext:
         self._indicator_cache: dict[tuple[Any, ...], pd.Series | pd.DataFrame] = {}
         self._handler_shapes: dict[str, tuple[Any, int | None]] = {}
         self._order_sequence = 0
+        self._order_scope: tuple[str, dict[tuple[str, str, str], int]] | None = None
         self._order_statuses: dict[str, dict[str, Any]] = {}
         self._cancelled_order_ids: set[str] = set()
         self.live_order_cancellation = False
@@ -511,6 +524,10 @@ class StrategyRuntimeContext:
         frequency: str,
     ) -> pd.Series | pd.DataFrame:
         factor_id, normalized, outputs = _builtin_indicator_contract(library_id, params)
+        if factor_id == "bollinger_bands" and not frame.empty:
+            from app.services.factors.registry import compute_bollinger_series
+
+            return compute_bollinger_series(frame, normalized).rename(outputs[0][0])
         resolved_target = self.portal.resolve_key(target, frequency=frequency)
         cache_key = (
             resolved_target,
@@ -645,9 +662,18 @@ class StrategyRuntimeContext:
             name: kwargs.get(name)
             for name in (
                 "stop_loss_pct",
+                "stop_loss_price",
                 "take_profit_pct",
+                "take_profit_price",
                 "trailing_stop_pct",
+                "trailing_stop_points",
                 "trailing_activation_pct",
+                "trailing_activation_points",
+                "exit_fraction",
+                "stop_loss_exit_fraction",
+                "take_profit_exit_fraction",
+                "trailing_exit_fraction",
+                "time_limit_exit_fraction",
                 "time_limit_seconds",
                 "trailing_rebase_on_scale_in",
             )
@@ -686,7 +712,15 @@ class StrategyRuntimeContext:
                 if self.current_dt is not None
                 else "discovery"
             )
-            client_order_id = f"strategy-v2:{timestamp}:{self._order_sequence}"
+            if self._order_scope is not None:
+                prefix, sequences = self._order_scope
+                order_key = (key, kind, _normalize_position_side(kwargs.get("position_side")))
+                sequence = sequences.get(order_key, 0) + 1
+                sequences[order_key] = sequence
+                digest = hashlib.sha256(repr((prefix, order_key, sequence)).encode()).hexdigest()
+                client_order_id = f"schedule-v2:{digest}"
+            else:
+                client_order_id = f"strategy-v2:{timestamp}:{self._order_sequence}"
         client_order_id = client_order_id[:100]
         self._order_statuses.setdefault(client_order_id, {
             "client_order_id": client_order_id,
@@ -793,6 +827,8 @@ class MultiAssetSimulationBroker:
         self.rebalance_records: list[dict[str, Any]] = []
         self.holding_snapshots: list[dict[str, Any]] = []
         self.protection_engine = ProtectionEngine()
+        self._deferred_protection_orders: list[OrderIntent] = []
+        self._deferred_protection_decisions: dict[str, tuple[float, ProtectionDecision, bool]] = {}
         self.equity_curve: list[dict[str, Any]] = []
         self._order_sequence = 0
         self.bankrupt = False
@@ -1463,10 +1499,17 @@ class MultiAssetSimulationBroker:
         portal: MultiAssetDataPortal,
         timestamp: Any,
     ) -> list[ProtectionDecision]:
-        candidates: list[tuple[str, str, str, ProtectionDecision]] = []
-        orders: list[OrderIntent] = []
+        candidates: list[tuple[str, str, str, float, ProtectionDecision, bool]] = []
+        orders = list(self._deferred_protection_orders)
+        pending_keys = set(self._deferred_protection_decisions)
+        for order in orders:
+            key = _position_key(order.symbol, order.position_side)
+            fraction, decision, reported = self._deferred_protection_decisions[key]
+            candidates.append((key, order.symbol, order.position_side, fraction, decision, reported))
         price_overrides: dict[str, float] = {}
         for position_key, state in list(self._protections.items()):
+            if position_key in pending_keys:
+                continue
             position = self.portfolio.positions.get(position_key)
             symbol = position.symbol if position is not None else str(state.symbol or "")
             bar = portal.bar_at(symbol, timestamp)
@@ -1485,14 +1528,17 @@ class MultiAssetSimulationBroker:
             if decision is None:
                 continue
             position_side = _normalize_position_side(position.position_side)
-            candidates.append((position_key, symbol, position_side, decision))
+            exit_fraction = state.spec.exit_fraction_for(decision.reason)
+            target_amount = position.amount * (1.0 - exit_fraction)
+            candidates.append((position_key, symbol, position_side, exit_fraction, decision, False))
             orders.append(OrderIntent(
                 symbol,
                 "target_quantity",
-                0.0,
+                target_amount,
                 decision.reason,
                 signal_time=pd.Timestamp(timestamp),
                 position_side=position_side,
+                pending_direction=-1 if position.amount > 0 else 1,
             ))
             price_overrides[position_key] = decision.price
 
@@ -1501,20 +1547,28 @@ class MultiAssetSimulationBroker:
 
         execution_start = len(self.executions)
         ledger_start = len(self.order_ledger)
-        self.execute(
+        deferred = self.execute(
             orders,
             portal,
             timestamp,
             price_overrides=price_overrides,
         )
+        self._deferred_protection_orders = deferred
+        self._deferred_protection_decisions = {}
+        deferred_keys = {_position_key(order.symbol, order.position_side) for order in deferred}
         executed = {
-            (str(item.get("position_key") or ""), str(item.get("reason") or ""))
+            (str(item.get("position_key") or ""), str(item.get("reason") or "")): item
             for item in self.executions[execution_start:]
         }
         attempted = self.order_ledger[ledger_start:]
         decisions: list[ProtectionDecision] = []
-        for position_key, symbol, position_side, decision in candidates:
-            if (position_key, decision.reason) not in executed:
+        for position_key, symbol, position_side, exit_fraction, decision, reported in candidates:
+            fill = executed.get((position_key, decision.reason))
+            if position_key in deferred_keys:
+                self._deferred_protection_decisions[position_key] = (
+                    exit_fraction, decision, reported or fill is not None,
+                )
+            if fill is None:
                 target_already_met = any(
                     item.get("symbol") == symbol
                     and _normalize_position_side(item.get("positionSide")) == position_side
@@ -1523,8 +1577,27 @@ class MultiAssetSimulationBroker:
                     for item in attempted
                 )
                 if target_already_met:
-                    self._protections.pop(position_key, None)
+                    state = self._protections.get(position_key)
+                    if state is not None and exit_fraction < 1.0:
+                        state.disabled_reasons.add(decision.reason)
+                        if not state.has_active_protection:
+                            self._protections.pop(position_key, None)
+                    else:
+                        self._protections.pop(position_key, None)
                 continue
+            state = self._protections.get(position_key)
+            if state is not None and exit_fraction < 1.0:
+                state.disabled_reasons.add(decision.reason)
+                if not state.has_active_protection:
+                    self._protections.pop(position_key, None)
+            if reported:
+                continue
+            if position_key in pending_keys:
+                decision = replace(
+                    decision,
+                    price=float(fill["reference_price"]),
+                    timestamp=pd.Timestamp(timestamp),
+                )
             decisions.append(decision)
             self.protection_events.append({
                 "symbol": symbol,
@@ -1532,6 +1605,7 @@ class MultiAssetSimulationBroker:
                 "reason": decision.reason,
                 "triggerPrice": decision.trigger_price,
                 "fillReferencePrice": decision.price,
+                "exitFraction": exit_fraction,
                 "time": _backtest_time_iso(decision.timestamp),
             })
         return decisions
@@ -1833,8 +1907,12 @@ class StrategyV2BacktestRunner:
         universe_resolver=None,
         instrument_rules: InstrumentRulesSnapshot | Mapping[str, InstrumentRules | Mapping[str, Any]] | None = None,
         custom_factor_resolver=None,
+        discovery_snapshot: Mapping[str, Any] | None = None,
     ) -> None:
-        self.program: CompiledStrategyV2 = compile_strategy_v2(code)
+        self.program: CompiledStrategyV2 = compile_strategy_v2(
+            code,
+            discovery_snapshot=discovery_snapshot,
+        )
         requested_leverage = max(1.0, float(leverage or 1.0)) if leverage_enabled else 1.0
         if requested_leverage > 1.0 and not self.program.manifest.leverage_allowed:
             raise StrategyV2ContractError("strategyV2.leverageNotAllowed")
@@ -2032,25 +2110,8 @@ class StrategyV2BacktestRunner:
         if schedule.frequency not in {"daily", "weekly", "monthly"}:
             return False
 
-        def occurrence(anchor: pd.Timestamp) -> pd.Timestamp:
-            scheduled_date = anchor.normalize()
-            if schedule.frequency == "weekly":
-                target_weekday = max(1, min(7, int(schedule.weekday or 1))) - 1
-                scheduled_date += pd.Timedelta(days=target_weekday - anchor.weekday())
-            elif schedule.frequency == "monthly":
-                target_day = max(1, int(schedule.monthday or 1))
-                last_day = calendar.monthrange(anchor.year, anchor.month)[1]
-                scheduled_date = pd.Timestamp(
-                    year=anchor.year,
-                    month=anchor.month,
-                    day=min(target_day, last_day),
-                    tz=anchor.tz,
-                )
-            if _is_intraday_frequency(bar_frequency) and schedule.time:
-                scheduled_date += _parse_schedule_time(schedule.time)
-            return scheduled_date
-
-        scheduled_at = occurrence(current)
+        occurrence = StrategyV2BacktestRunner._schedule_occurrence
+        scheduled_at = occurrence(schedule, current, bar_frequency)
         if current < scheduled_at:
             if previous is None or schedule.frequency == "daily":
                 return False
@@ -2058,15 +2119,50 @@ class StrategyV2BacktestRunner:
             # (weekend, holiday).  Catch it up on the first bar after it, as
             # already happens when the gap stays inside one period.
             if schedule.frequency == "weekly":
-                scheduled_at = occurrence(current - pd.DateOffset(days=7))
+                scheduled_at = occurrence(schedule, current - pd.DateOffset(days=7), bar_frequency)
             else:
-                scheduled_at = occurrence(current.replace(day=1) - pd.DateOffset(days=1))
+                scheduled_at = occurrence(
+                    schedule,
+                    current.replace(day=1) - pd.DateOffset(days=1),
+                    bar_frequency,
+                )
             return previous < scheduled_at <= current
         if previous is None:
             return True
         if schedule.frequency == "daily" and not _is_intraday_frequency(bar_frequency):
             return current.date() != previous.date()
         return previous < scheduled_at <= current
+
+    @staticmethod
+    def _schedule_occurrence(
+        schedule,
+        anchor: pd.Timestamp,
+        bar_frequency: str = "1d",
+    ) -> pd.Timestamp:
+        anchor = pd.Timestamp(anchor)
+        timezone = anchor.tz
+        local_anchor = anchor.tz_localize(None) if timezone is not None else anchor
+        scheduled_date = local_anchor.normalize()
+        if schedule.frequency == "weekly":
+            target_weekday = max(1, min(7, int(schedule.weekday or 1))) - 1
+            scheduled_date += pd.Timedelta(days=target_weekday - local_anchor.weekday())
+        elif schedule.frequency == "monthly":
+            target_day = max(1, int(schedule.monthday or 1))
+            last_day = calendar.monthrange(local_anchor.year, local_anchor.month)[1]
+            scheduled_date = pd.Timestamp(
+                year=local_anchor.year,
+                month=local_anchor.month,
+                day=min(target_day, last_day),
+            )
+        if _is_intraday_frequency(bar_frequency) and schedule.time:
+            scheduled_date += _parse_schedule_time(schedule.time)
+        if timezone is not None:
+            scheduled_date = scheduled_date.tz_localize(
+                timezone,
+                ambiguous=False,
+                nonexistent="shift_forward",
+            )
+        return scheduled_date
 
     def _result(self) -> dict[str, Any]:
         initial = float(self.broker.portfolio.starting_cash)
@@ -2413,8 +2509,12 @@ class StrategyV2LiveSession:
         deployment_risk: Mapping[str, Any] | None = None,
         universe_resolver=None,
         schedule_timezone: str = "UTC",
+        discovery_snapshot: Mapping[str, Any] | None = None,
     ) -> None:
-        self.program = compile_strategy_v2(code)
+        self.program = compile_strategy_v2(
+            code,
+            discovery_snapshot=discovery_snapshot,
+        )
         self._universe_resolver = universe_resolver
         self.portal = MultiAssetDataPortal(
             frames,
@@ -2443,6 +2543,9 @@ class StrategyV2LiveSession:
         self.protection_specs: dict[str, ProtectionSpec] = {}
         self.protection_states: dict[str, ProtectionState] = {}
         self._protection_exit_pending: set[str] = set()
+        self._protection_exit_targets: dict[str, float] = {}
+        self._protection_exit_reasons: dict[str, str] = {}
+        self._protection_exit_orders: dict[str, dict[str, Any]] = {}
         self.deployment_risk = dict(deployment_risk or {})
         self._deployment_equity_exit_pending = False
         self._deployment_equity_stop_reason = ""
@@ -2478,19 +2581,16 @@ class StrategyV2LiveSession:
             self.context.current_dt = timestamp
             self._invoke("before_trading_start", self.context, self.context.data)
 
-        previous_schedule_check = self.last_schedule_check
-        if previous_schedule_check is not None and schedule_clock > previous_schedule_check:
-            self.context.current_dt = schedule_clock
-            for schedule in self.program.manifest.schedules:
-                if StrategyV2BacktestRunner._schedule_due(
-                    schedule,
-                    schedule_clock,
-                    previous_schedule_check,
-                    "1m",
-                ):
-                    self._invoke(schedule.callback, self.context, self.context.data)
-        self.last_schedule_check = schedule_clock
-
+        due_schedules = self._due_live_schedules(schedule_clock)
+        for schedule_index, schedule, scheduled_at in due_schedules:
+            # Schedule IDs must not depend on intervening bar/risk orders.
+            self.context.current_dt = scheduled_at
+            previous_scope = self.context._order_scope
+            self.context._order_scope = (f"{scheduled_at.isoformat()}:{schedule_index}", {})
+            try:
+                self._invoke(schedule.callback, self.context, self.context.data)
+            finally:
+                self.context._order_scope = previous_scope
         if bar_advanced:
             self.context.current_dt = timestamp
             if self.program.manifest.strategy_type == "portfolio" and not self.program.manifest.schedules:
@@ -2499,9 +2599,41 @@ class StrategyV2LiveSession:
         orders = self.context.flush_orders()
         self._capture_protection_intents(orders)
         logs = self.context.flush_logs()
+        self.last_schedule_check = max(self.last_schedule_check or schedule_clock, schedule_clock)
         if bar_advanced:
             self.last_processed = timestamp
         return orders, logs, timestamp
+
+    def has_due_schedule(self, schedule_time: Any = None) -> bool:
+        if not self.program.manifest.schedules:
+            return False
+        return bool(self._due_live_schedules(self._schedule_clock(schedule_time)))
+
+    def _due_live_schedules(self, schedule_clock: pd.Timestamp):
+        previous = self.last_schedule_check
+        if previous is None or schedule_clock <= previous:
+            return []
+        due = []
+        for schedule_index, schedule in enumerate(self.program.manifest.schedules):
+            scheduled_at = StrategyV2BacktestRunner._schedule_occurrence(
+                schedule,
+                schedule_clock,
+                "1m",
+            )
+            if scheduled_at > schedule_clock:
+                if schedule.frequency == "monthly":
+                    previous_period = schedule_clock.replace(day=1) - pd.DateOffset(days=1)
+                else:
+                    previous_period = schedule_clock - pd.DateOffset(
+                        days=7 if schedule.frequency == "weekly" else 1,
+                    )
+                scheduled_at = StrategyV2BacktestRunner._schedule_occurrence(schedule, previous_period, "1m")
+            if (
+                previous < scheduled_at <= schedule_clock
+                and schedule_clock - scheduled_at <= _LIVE_SCHEDULE_GRACE
+            ):
+                due.append((schedule_index, schedule, scheduled_at))
+        return due
 
     def _schedule_clock(self, value: Any = None) -> pd.Timestamp:
         if value is None:
@@ -2561,7 +2693,11 @@ class StrategyV2LiveSession:
                 )
             else:
                 new_average = float(position.avg_cost)
-                if abs(new_average - state.entry_price) > max(1e-12, abs(state.entry_price) * 1e-10):
+                if (
+                    symbol not in self._protection_exit_pending
+                    and abs(new_average - state.entry_price)
+                    > max(1e-12, abs(state.entry_price) * 1e-10)
+                ):
                     state.apply_scale_in(
                         entry_price=new_average,
                         fill_price=float(position.last_price or new_average),
@@ -2569,10 +2705,46 @@ class StrategyV2LiveSession:
                         scaled_at=self.context.current_dt,
                     )
         for symbol in list(self._protection_exit_pending):
-            if symbol not in synced:
+            position = synced.get(symbol)
+            target = self._protection_exit_targets.get(symbol, 0.0)
+            tracked = self._protection_exit_orders.get(symbol, {})
+            status = self.context.get_order_status(tracked.get("client_order_id"))
+            terminal = str(status.get("status") or "").lower()
+            filled = max(0.0, float(status.get("filled_quantity") or 0.0))
+            start_amount = float(tracked.get("start_amount") or 0.0)
+            reconciled = position is None or (
+                position.amount * start_amount >= 0
+                and abs(position.amount) <= max(0.0, abs(start_amount) - filled) + 1e-12
+            )
+            reached = position is None or (
+                position.amount * target >= 0
+                and abs(position.amount) <= abs(target) + 1e-12
+            )
+            # A completed partial exit may be rounded down to the venue lot.
+            # Require both terminal fill evidence and the matching ledger move;
+            # a submitted/partially filled order must never unlock the leg.
+            reached = reached or (
+                target != 0 and terminal == "filled" and filled > 0 and reconciled
+            )
+            if reached:
                 self._protection_exit_pending.discard(symbol)
-                self.protection_specs.pop(symbol, None)
-                self.protection_states.pop(symbol, None)
+                self._protection_exit_targets.pop(symbol, None)
+                self._protection_exit_reasons.pop(symbol, None)
+                self._protection_exit_orders.pop(symbol, None)
+                state = self.protection_states.get(symbol)
+                if position is not None and state is not None and position.avg_cost > 0:
+                    state.entry_price = float(position.avg_cost)
+                if (
+                    position is None
+                    or abs(position.amount) <= 1e-12
+                    or state is None
+                    or not state.has_active_protection
+                ):
+                    self.protection_specs.pop(symbol, None)
+                    self.protection_states.pop(symbol, None)
+            elif tracked and terminal in {"filled", "rejected", "failed", "cancelled", "canceled", "expired"}:
+                if filled == 0 or reconciled:
+                    self.release_protection_exit(position.symbol, position_side=position.position_side)
         if available_cash is not None:
             self.portfolio.available_cash = float(available_cash)
         if total_value is not None:
@@ -2608,16 +2780,33 @@ class StrategyV2LiveSession:
             )
             if decision is None:
                 continue
+            target_amount = position.amount * (
+                1.0 - state.spec.exit_fraction_for(decision.reason)
+            )
+            if self._protection_exit_reasons.get(position_key) == decision.reason:
+                target_amount = self._protection_exit_targets.get(position_key, target_amount)
+            self.context._order_sequence += 1
+            reference = f"protection-v2:{ts.isoformat()}:{self.context._order_sequence}"
+            self.context.update_order_statuses({reference: {
+                "client_order_id": reference, "status": "queued", "filled_quantity": 0.0,
+            }})
             exits.append(OrderIntent(
                 position.symbol,
                 "target_quantity",
-                0.0,
+                target_amount,
                 decision.reason,
                 position_side=position.position_side,
+                client_order_id=reference,
             ))
             self.context.set_last_exit_reason(position_key, decision.reason)
             self.context.set_last_exit_reason(position.symbol, decision.reason)
             self._protection_exit_pending.add(position_key)
+            self._protection_exit_targets[position_key] = target_amount
+            self._protection_exit_reasons[position_key] = decision.reason
+            self._protection_exit_orders[position_key] = {
+                "client_order_id": reference, "start_amount": position.amount,
+            }
+            state.disabled_reasons.add(decision.reason)
         return exits
 
     def evaluate_equity_risk(
@@ -2760,9 +2949,14 @@ class StrategyV2LiveSession:
         position_side: object = "",
     ) -> None:
         """Allow a protection close to be retried after submission was rejected."""
-        self._protection_exit_pending.discard(
-            _position_key(symbol, position_side)
-        )
+        position_key = _position_key(symbol, position_side)
+        self._protection_exit_pending.discard(position_key)
+        self._protection_exit_orders.pop(position_key, None)
+        # Retain the original target across cancellations and partial fills.
+        reason = self._protection_exit_reasons.get(position_key, "")
+        state = self.protection_states.get(position_key)
+        if state is not None and reason:
+            state.disabled_reasons.discard(reason)
 
     def session_snapshot(self) -> dict[str, Any]:
         snapshot = {
@@ -2771,11 +2965,9 @@ class StrategyV2LiveSession:
         }
         if self.context._cancelled_order_ids:
             snapshot["cancelRequests"] = sorted(self.context._cancelled_order_ids)
-        if self.persist_strategy_state:
+        if (self.persist_strategy_state or self.program.manifest.schedules
+                or self.program.manifest.strategy_type == "portfolio"):
             snapshot.update({
-                "strategyState": _snapshot_state_value(
-                    dict(vars(self.program.state))
-                ),
                 "lastProcessed": (
                     pd.Timestamp(self.last_processed).isoformat()
                     if self.last_processed is not None
@@ -2785,6 +2977,14 @@ class StrategyV2LiveSession:
                     pd.Timestamp(self.last_schedule_check).isoformat()
                     if self.last_schedule_check is not None
                     else None
+                ),
+            })
+        if self.program.manifest.schedules:
+            snapshot["orderSequence"] = int(self.context._order_sequence)
+        if self.persist_strategy_state:
+            snapshot.update({
+                "strategyState": _snapshot_state_value(
+                    dict(vars(self.program.state))
                 ),
                 "orderStatuses": self.context.order_status_snapshot(),
                 "exitReasons": self.context.exit_reason_snapshot(),
@@ -2802,6 +3002,24 @@ class StrategyV2LiveSession:
         elif "states" in raw or "specs" in raw:
             # Backward compatibility with the old protection-only snapshot.
             self.restore_protection_snapshot(raw)
+        if (self.persist_strategy_state or self.program.manifest.schedules
+                or self.program.manifest.strategy_type == "portfolio"):
+            try:
+                if raw.get("lastProcessed"):
+                    self.last_processed = pd.Timestamp(raw["lastProcessed"])
+                if raw.get("lastScheduleCheck"):
+                    self.last_schedule_check = pd.Timestamp(raw["lastScheduleCheck"])
+            except (TypeError, ValueError):
+                self.last_processed = None
+                self.last_schedule_check = None
+        if self.program.manifest.schedules:
+            try:
+                self.context._order_sequence = max(
+                    0,
+                    int(raw.get("orderSequence") or 0),
+                )
+            except (TypeError, ValueError):
+                self.context._order_sequence = 0
         if self.persist_strategy_state:
             strategy_state = raw.get("strategyState")
             if isinstance(strategy_state, Mapping):
@@ -2817,20 +3035,15 @@ class StrategyV2LiveSession:
                 if isinstance(raw.get("exitReasons"), Mapping)
                 else {}
             )
-            try:
-                if raw.get("lastProcessed"):
-                    self.last_processed = pd.Timestamp(raw["lastProcessed"])
-                if raw.get("lastScheduleCheck"):
-                    self.last_schedule_check = pd.Timestamp(raw["lastScheduleCheck"])
-            except Exception:
-                self.last_processed = None
-                self.last_schedule_check = None
 
     def protection_snapshot(self) -> dict[str, Any]:
         return {
             "specs": {symbol: spec.metadata() for symbol, spec in self.protection_specs.items()},
             "states": {symbol: state.metadata() for symbol, state in self.protection_states.items()},
             "exitPending": sorted(self._protection_exit_pending),
+            "exitTargets": dict(self._protection_exit_targets),
+            "exitReasons": dict(self._protection_exit_reasons),
+            "exitOrders": {key: dict(value) for key, value in self._protection_exit_orders.items()},
         }
 
     def restore_protection_snapshot(self, values: Mapping[str, Any] | None) -> None:
@@ -2859,12 +3072,43 @@ class StrategyV2LiveSession:
             for item in (raw.get("exitPending") or [])
             if str(item) in specs and str(item) in states
         }
+        self._protection_exit_targets = {}
+        for symbol, target in dict(raw.get("exitTargets") or {}).items():
+            key = str(symbol)
+            if key not in specs or key not in states:
+                continue
+            try:
+                value = float(target)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(value):
+                self._protection_exit_targets[key] = value
+        self._protection_exit_reasons = {
+            str(symbol): str(reason)
+            for symbol, reason in dict(raw.get("exitReasons") or {}).items()
+            if str(symbol) in specs and str(symbol) in states
+            and str(reason) in _PROTECTION_EXIT_REASONS
+        }
+        self._protection_exit_orders = {
+            str(symbol): dict(value)
+            for symbol, value in dict(raw.get("exitOrders") or {}).items()
+            if str(symbol) in self._protection_exit_pending and isinstance(value, Mapping)
+        }
+        for tracked in self._protection_exit_orders.values():
+            reference = str(tracked.get("client_order_id") or "")
+            if reference:
+                self.context.update_order_statuses({reference: {
+                    "client_order_id": reference, "status": "unknown", "filled_quantity": 0.0,
+                }})
 
     def _capture_protection_intents(self, orders: Iterable[OrderIntent]) -> None:
         for order in orders:
             position_key = _position_key(order.symbol, order.position_side)
             if order.protection is not None:
                 self.protection_specs[position_key] = order.protection
+                if position_key not in self._protection_exit_pending:
+                    self._protection_exit_targets.pop(position_key, None)
+                    self._protection_exit_reasons.pop(position_key, None)
 
     def _bind_runtime_api(self) -> None:
         ctx = self.context
@@ -2901,9 +3145,14 @@ class StrategyV2LiveSession:
             return None
         try:
             return self.context.invoke_handler(handler_name, handler, args)
-        except StrategyV2ContractError:
-            raise
         except Exception as exc:
+            # Failed evaluations must not leak queued orders into risk/tick calls.
+            for intent in self.context.flush_orders():
+                status = self.context._order_statuses.get(intent.client_order_id, {})
+                if status.get("status") == "queued":
+                    self.context._order_statuses.pop(intent.client_order_id, None)
+            if isinstance(exc, StrategyV2ContractError):
+                raise
             raise StrategyV2ContractError(f"strategyV2.runtimeFailed:{handler_name}:{exc}") from exc
 
 
