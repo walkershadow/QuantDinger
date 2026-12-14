@@ -5,7 +5,8 @@ import os
 
 import pandas as pd
 
-from app.data_sources.quote_time import quote_timestamp
+from app.data_sources.quote_time import observation_time
+from app.observability.market import report
 from app.services.market_schedule import CALENDAR_BY_MARKET, equity_order_session_error
 
 
@@ -37,7 +38,7 @@ def execution_price_age_limit(key, fallback, execution_mode="live"):
     return fallback
 
 
-def daily_signal_wait_reason(candidates, prices, seen_at, *, clock, max_age, quotes, now, execution_mode="live"):
+def daily_signal_wait_reason(candidates, prices, seen_at, *, clock, max_age, quotes, now, execution_mode="live", skip_unavailable=False):
     """Describe the exact missing execution quotes without weakening freshness."""
     missing = sorted(str(member["key"]) for member in candidates if (
         str(member["key"]) not in prices
@@ -49,10 +50,11 @@ def daily_signal_wait_reason(candidates, prices, seen_at, *, clock, max_age, quo
     details = []
     for key in missing[:10]:
         quote = quotes.get(key) or {}
-        observed = quote_timestamp(quote.get("quote_time"))
+        observed = observation_time(quote)
         age = f"{max(0, int(pd.Timestamp(now).timestamp() - observed))}s" if observed else "unknown"
-        details.append(f"{key}[source={quote.get('quote_source') or 'unknown'},age={age}]")
-    return f"Daily signal waiting for fresh quotes: {len(missing)}/{len(candidates)}; " + ", ".join(details)
+        details.append(f"{key}[source={quote.get('quote_source') or quote.get('source') or 'unknown'},age={age}]")
+    action = "skipping unavailable quotes" if skip_unavailable and len(missing) < len(candidates) else "waiting for fresh quotes"
+    return f"Daily signal {action}: {len(missing)}/{len(candidates)}; " + ", ".join(details)
 
 
 def filter_execution_prices(prices, equity_quotes, *, now, execution_mode):
@@ -67,7 +69,10 @@ def filter_execution_prices(prices, equity_quotes, *, now, execution_mode):
             accepted[key] = price
             continue
         quote = equity_quotes.get(key) or {}
-        observed = quote_timestamp(quote.get("quote_time"))
+        if quote.get("stale"):
+            report(quote.get("quote_source") or market, "execution_check", "stale")
+            continue
+        observed = observation_time(quote)
         try:
             quoted_price = float(quote.get("last") or 0)
         except (ValueError, TypeError):
@@ -77,6 +82,7 @@ def filter_execution_prices(prices, equity_quotes, *, now, execution_mode):
         if quoted_price != price:
             continue
         if not 0 <= current.timestamp() - observed <= max_age:
+            report(quote.get("quote_source") or market, "execution_check", "stale")
             continue
         if equity_order_session_error(
             market, now=current.to_pydatetime(),
